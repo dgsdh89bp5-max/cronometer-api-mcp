@@ -19,12 +19,13 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.14",
-    "Topic :: Scientific/Engineering :: Medical Science Apps.",
 ]
 dependencies = [
-    "fastmcp>=3.4.2,<4",
-    # <2 until the MCPServer migration: 2.x moved mcp.server.fastmcp
-    "mcp>=1.29.0,<2",
+    # Horizon (FastMCP Gateway) installs and runs the server with the fastmcp
+    # CLI, so the hosted entrypoint in horizon.py needs it. FastMCP 4 is the
+    # line built on MCP SDK v2, which the server itself uses.
+    "fastmcp>=4.2,<5",
+    "mcp>=2.0.0,<3",
     "httpx[socks]>=0.27.0",
     "python-dotenv>=1.0.0",
     "tzdata>=2024.1",
