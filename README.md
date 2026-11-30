@@ -39,6 +39,20 @@ export CRONOMETER_USERNAME="your@email.com"
 export CRONOMETER_PASSWORD="your-password"
 ```
 
+#### Optional: two-factor authentication
+
+If the account has two-factor authentication enabled, `/api/v2/login`
+answers `TOTP_CODE_REQUIRED` unless the request carries the current 6-digit
+code. Give the server the base32 key that Cronometer showed when 2FA was set
+up (the same key you scanned into your authenticator app) and it derives the
+code itself at every login (RFC 6238, SHA-1, 30 s period):
+
+```bash
+export CRONOMETER_TOTP_SECRET="ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567"
+```
+
+Spaces and lowercase are fine. Leave it unset for accounts without 2FA.
+
 #### Optional: override the account timezone
 
 Diary entries are stamped in your Cronometer account's timezone, which the
@@ -68,7 +82,9 @@ cached session, so it also overrides a stale cached timezone.
       "command": ["uvx", "cronometer-api-mcp"],
       "environment": {
         "CRONOMETER_USERNAME": "{env:CRONOMETER_USERNAME}",
-        "CRONOMETER_PASSWORD": "{env:CRONOMETER_PASSWORD}"
+        "CRONOMETER_PASSWORD": "{env:CRONOMETER_PASSWORD}",
+        "CRONOMETER_TOTP_SECRET": "{env:CRONOMETER_TOTP_SECRET}",
+        "CRONOMETER_ACCOUNT_TZ": "{env:CRONOMETER_ACCOUNT_TZ}"
       },
       "enabled": true
     }
@@ -86,7 +102,9 @@ cached session, so it also overrides a stale cached timezone.
       "args": ["cronometer-api-mcp"],
       "env": {
         "CRONOMETER_USERNAME": "your@email.com",
-        "CRONOMETER_PASSWORD": "your-password"
+        "CRONOMETER_PASSWORD": "your-password",
+        "CRONOMETER_TOTP_SECRET": "your-base32-key",
+        "CRONOMETER_ACCOUNT_TZ": "America/Los_Angeles"
       }
     }
   }
@@ -99,7 +117,7 @@ cached session, so it also overrides a stale cached timezone.
 
 | Tool | Description |
 |------|-------------|
-| `get_food_log` | Diary entries for a date, each enriched with food name, source, serving measure/count, and that food's per-entry nutrient contribution, plus an energy_summary (target/consumed/remaining kcal) and a nutrition_summary of consumed totals for every tracked nutrient |
+| `get_food_log` | Diary entries for a date, each enriched with food name, source, serving measure/count, that food's per-entry nutrient contribution, and the diary group (meal slot) it sits in, plus an energy_summary (target/consumed/remaining kcal) and a nutrition_summary of consumed totals for every tracked nutrient. `detail="compact"` returns a small object per entry instead of the nutrient arrays, and `food_id` narrows the entries to one food |
 | `get_daily_nutrition` | Consumed macro and micronutrient totals for every nutrient tracked in Cronometer |
 | `get_nutrition_scores` | Category scores (Vitamins, Minerals, etc.) with per-nutrient consumed amounts and confidence levels |
 
@@ -109,28 +127,84 @@ cached session, so it also overrides a stale cached timezone.
 |------|-------------|
 | `search_foods` | Search the Cronometer food database by name |
 | `get_food_details` | Full nutrition profile and serving sizes for a food |
+| `get_recent_foods` | List remembered foods and their servings in the app's Most Recent order |
+| `get_frequent_foods` | Rank the same foods by Cronometer's frequency counter |
 
 ### Diary Management
 
 | Tool | Description |
 |------|-------------|
-| `add_food_entry` | Log a food serving to the diary |
-| `remove_food_entry` | Remove one or more diary entries |
-| `add_custom_food` | Create a custom food with specified nutrition |
+| `get_diary_groups` | The account's diary groups (meal slots) and their names, for interpreting the group in each entry's `order` |
+| `add_food_entry` | Log a food serving to the diary, optionally at a given time of day |
+| `update_food_entry` | Change a logged entry's amount or measure, or move it to another diary group |
+| `remove_food_entry` | Remove one or more diary entries: foods, exercises, notes or biometrics |
+| `add_custom_food` | Create a custom food with specified nutrition and optional barcodes |
+| `update_custom_food` | Edit a custom food in place: name, nutrition, serving size, or barcodes |
+| `delete_custom_food` | Retire a custom food so it leaves search and the Custom Foods list (existing diary entries are kept) |
+| `delete_recipe` | Delete a recipe or saved meal: retired by default (diary entries are kept), or permanently, which also removes the diary entries that logged it |
+| `add_recipe` | Create a recipe from existing foods referenced by ID and gram weight |
+| `update_recipe` | Edit a recipe in place: name, ingredients and amounts, serving size, or notes; nutrition is recalculated |
+| `import_recipe` | Create a recipe from a free-text ingredient list; Cronometer matches each line to a database food and converts the amount to grams |
 | `copy_day` | Copy all entries from the previous day |
 | `mark_day_complete` | Mark a diary day as complete or incomplete |
+| `add_note` | Add a note to a diary day, optionally at a given time of day |
+| `update_note` | Replace the text of a diary note |
 
 ### Targets & Tracking
 
 | Tool | Description |
 |------|-------------|
-| `get_macro_targets` | Weekly macro schedule and saved target templates |
+| `search_activities` | Find activities to log as exercise, by name |
+| `add_exercise` | Log an exercise with its duration and calories burned |
+| `get_macro_targets` | Fixed-gram macro targets, weight goal, macro split (percent of energy), weekly macro schedule and saved target templates |
+| `set_macro_targets` | Set protein / fat / net-carb targets in grams, the weekly weight goal (which moves the calorie target) and the sodium range; writes both the profile prefs and the per-nutrient target rows |
+| `set_macro_split` | Set the protein / carbs / fat split in percent of energy |
 | `get_fasting_history` | Fasting history within a date range |
 | `get_fasting_stats` | Aggregate fasting statistics |
 | `list_biometrics` | List trackable biometric metrics and their units |
 | `get_biometrics` | Biometric time series (e.g. weight, body fat) within a date range |
+| `add_biometric` | Record a biometric reading such as a weight or body fat |
 
 All date parameters use `YYYY-MM-DD` format and default to today when omitted.
+
+### Diary groups
+
+`add_food_entry`, `add_note`, and `add_exercise` accept `diary_group="auto"`
+or an enabled group name from `get_diary_groups`. Names match ignoring case
+and whitespace, in any language. Group 0 and Uncategorized are writable;
+duplicate enabled names must be made distinct in Cronometer.
+
+`"auto"` requires unique enabled groups named Breakfast, Lunch, Dinner, and
+Snacks, in any positions. It picks by the entry's time in the account timezone
+(`time=` for food and notes, or now). If any of those names is missing,
+disabled, or ambiguous, choose an explicit group name. Missing profile prefs
+use compatibility defaults; explicit names and visibility flags take precedence.
+
+Python client callers: omit `diary_group` or pass `None` for automatic selection.
+An integer, including `0`, always selects that actual group number.
+
+### Relative dates and recent days
+
+`get_food_log`, `get_daily_nutrition`, and `get_nutrition_scores` also accept
+`"today"`, `"yesterday"`, and `"N days ago"` as their `date`. These are resolved
+at call time using your Cronometer account timezone, so Claude can pass relative
+inputs without relying on dates from earlier in a long conversation.
+
+`get_food_log` and `get_daily_nutrition` accept `days` (1–31, default 1), counting
+back from the inclusive end `date`:
+
+```python
+get_food_log(date="yesterday")
+get_nutrition_scores(date="3 days ago")
+get_daily_nutrition(days=3)  # Last 3 days, including today
+get_daily_nutrition(date="yesterday", days=3)  # Previous 3 complete calendar days
+get_food_log(days=7)  # Recent meals, including today
+```
+
+For “my calories the last few days,” use `get_daily_nutrition(days=3)`.
+Single-day responses retain their existing shape. Multi-day responses contain
+`start_date`, `end_date`, and a `days` list of daily results, oldest first.
+Returned dates are always concrete `YYYY-MM-DD` values.
 
 ## Transport
 
@@ -150,8 +224,9 @@ Recommended secure configuration:
 
 1. Fork this repository into the GitHub account connected to Horizon.
 2. Create a hosted server in Horizon from the fork.
-3. Set the entrypoint to `horizon.py:mcp` to expose the complete server,
-   including diary writes.
+3. Set the entrypoint to `horizon.py:mcp`. It hosts every tool the stdio
+   server registers, diary writes included, with no separate tool list to
+   maintain.
 4. Leave the dependency field blank so Horizon discovers `uv.lock` and
    `pyproject.toml`.
 5. Add `CRONOMETER_USERNAME` and `CRONOMETER_PASSWORD` as encrypted Production
@@ -180,6 +255,31 @@ uv run cronometer-api-mcp
 
 The CLI auto-loads `.env` on startup (dev convenience only). Real environment variables always win over `.env`, so production deployments and MCP client `env` blocks are unaffected.
 
+### Releases
+
+Open **Actions → Release → Run workflow**, select **main**, and choose **patch**
+(default), **minor**, or **major**. CI must have passed for the selected commit;
+if it is still running, wait for it to finish before starting the release.
+
+The workflow increments the highest stable `vX.Y.Z` tag, tags the selected commit,
+and creates a GitHub Release with generated notes. Prerelease tags are ignored.
+For example, `v0.2.7` becomes `v0.2.8` for a patch or `v0.3.0` for a minor release.
+Release runs are serialized, and an already-released commit cannot be released again.
+
+The release workflow then dispatches **Publish to PyPI** (including the MCP Registry)
+and **Build Docker image** at the new tag. Check their separate runs for publishing
+completion; a successful Release run only confirms they were dispatched. Version
+fields in `pyproject.toml` and `server.json` are set from the tag during publishing.
+
+This uses the built-in `GITHUB_TOKEN` and existing OIDC publishing configuration;
+no PAT or GitHub App is needed. Explicit dispatch is necessary because releases
+created with `GITHUB_TOKEN` do not trigger `release: published` workflows.
+
+If dispatch or publishing fails, rerun the failed jobs in that workflow run rather
+than starting a new release. Existing PyPI uploads are skipped on retry so an MCP
+Registry failure can be retried. Manually published GitHub Releases also continue
+to trigger publishing.
+
 ## How It Works
 
 This server communicates with `mobile.cronometer.com` -- the same REST API used by the Cronometer Android/Flutter app. The API was reverse-engineered through:
@@ -192,6 +292,8 @@ The API uses two protocols:
 
 - **v2 (`POST /api/v2/*`)** -- JSON-body auth, used for most operations (food search, diary read/write, nutrition, fasting, macros, biometrics)
 - **v3 (`DELETE /api/v3/user/{id}/*`)** -- Header-based auth (`x-crono-session`), used for diary entry deletion
+
+Recipe import is the one asynchronous operation: `import_recipe` returns a job id, and `poll_async_result` is polled until the server reports 100% progress and attaches the parsed ingredients.
 
 ## Python API
 
@@ -218,6 +320,13 @@ client.add_serving(
 
 # Get today's diary
 diary = client.get_diary()
+
+# Import a recipe from a free-text ingredient list
+recipe = client.import_recipe("one hot dog\nketchup\nbun")
+print(recipe["food_id"], recipe["ingredients"])
+
+# Parse without saving, to review the matches first
+preview = client.import_recipe("2 tbsp olive oil\n200g chicken", save=False)
 
 # Get nutrition scores
 scores = client.get_nutrition_scores()

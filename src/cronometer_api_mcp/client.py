@@ -9,22 +9,41 @@ Frida-based traffic capture that established the auth flow and initial
 endpoints.
 """
 
+import base64
+import copy
+import hashlib
+import hmac
 import json
 import logging
+import math
 import os
-from datetime import date, datetime
+import re
+import struct
+import threading
+import time
+import unicodedata
+from datetime import date, datetime, timedelta
+from datetime import time as dtime
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
+from .barcode import normalize_barcodes
+from .macro import (
+    MACRO_SPLIT_PREFS,
+    macro_percentages,
+    macro_ratios,
+    validate_macro_split,
+)
+
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://mobile.cronometer.com"
 
-# Fallback timezone used only if the account's timezone can't be resolved from
-# the login response. Matches the value historically assumed by this client.
-_DEFAULT_TIMEZONE = "America/New_York"
+# Only when the zone can't be resolved at all. UTC, not a plausible zone to
+# make fallback more obvious
+_FALLBACK_TIMEZONE = "UTC"
 
 # Optional deploy-time override for the account timezone. When set to a valid
 # IANA zone name it is authoritative over both the login response and any
@@ -68,6 +87,34 @@ NUTRIENT_IDS = {
     "omega_6": 10002,
 }
 
+# Grams per ounce, matching the value Cronometer's own web client sends for the
+# "oz" measure it attaches to every recipe.
+_OZ_GRAMS = 28.3495231
+
+# Nutrient IDs create_custom_food() already writes via its named macro args
+# (including the derived/negative-ID duplicates it sends alongside them).
+# extra_nutrients must not reuse one of these -- see create_custom_food().
+# A serving name that leads with a plain number, e.g. "2 cookies".
+_QUANTITY_LED_NAME = re.compile(r"^\s*(\d+(?:\.\d+)?)\s+(\S.*)$")
+
+_RESERVED_CUSTOM_FOOD_NUTRIENT_IDS = frozenset(
+    {
+        NUTRIENT_IDS["energy"],
+        NUTRIENT_IDS["protein"],
+        NUTRIENT_IDS["fat"],
+        NUTRIENT_IDS["carbs"],
+        NUTRIENT_IDS["fiber"],
+        NUTRIENT_IDS["sugar"],
+        NUTRIENT_IDS["sodium"],
+        NUTRIENT_IDS["saturated_fat"],
+        NUTRIENT_IDS["net_carbs"],
+        -203,
+        -204,
+        -205,
+        -221,
+    }
+)
+
 # Macro fields surfaced as a flat convenience block in the daily summary,
 # mapped to their nutrient IDs. These are the values most relevant when
 # summarizing a day at a glance.
@@ -81,9 +128,63 @@ SUMMARY_MACRO_IDS = {
     "alcohol": 221,
 }
 
+# Recipe import is the API's one async job: import_recipe returns a future id,
+# poll_async_result is polled until it attaches a `result`.
+_IMPORT_RECIPE_ENDPOINT = "/api/v2/import_recipe"
+_POLL_ASYNC_ENDPOINT = "/api/v2/poll_async_result"
+_RECIPE_RESULT_TYPE = "recipe"
+_IMPORT_COMPLETE_PROGRESS = 100
+
+
+# Profile prefs holding the fixed-gram macro targets (each has a `.max` twin).
+FIXED_TARGET_PREFS = {
+    "protein_g": "targets.fixed.protein",
+    "fat_g": "targets.fixed.fats",
+    "net_carbs_g": "targets.fixed.net.carbs",
+}
+
+# The same macros also live as per-nutrient target rows (get_targets /
+# edit_target), which is what the app shows next to the diary totals. The two
+# stores are independent, so set_macro_targets writes both.
+TARGET_ROW_IDS = {"protein_g": 203, "fat_g": 204, "net_carbs_g": -1205}
+SODIUM_ID = 307
+
+# Compatibility defaults for missing DGnn names or DGnnON visibility prefs.
+_DIARY_GROUP_DEFAULTS = (
+    ("Uncategorized", True),
+    ("Breakfast", True),
+    ("Lunch", True),
+    ("Dinner", True),
+    ("Snacks", True),
+    ("Group 6", False),
+    ("Group 7", False),
+    ("Group 8", False),
+)
+
+# How long resolved diary group names are reused before the profile is read
+# again. A name that isn't found refreshes immediately regardless.
+_DIARY_GROUPS_TTL_SECONDS = 300
+
 
 class CronometerError(Exception):
     """Raised when a Cronometer API call fails."""
+
+
+def _totp_code(secret: str, for_time: float | None = None) -> str:
+    """Current RFC 6238 TOTP code (SHA-1, 30 s period, 6 digits) for `secret`.
+
+    `secret` is the base32 key shown by Cronometer when enabling two-factor
+    authentication; authenticator apps display it grouped and sometimes
+    lowercased, so whitespace and case are normalized before decoding.
+    """
+    normalized = "".join(secret.split()).upper()
+    normalized += "=" * (-len(normalized) % 8)
+    key = base64.b32decode(normalized)
+    counter = int((time.time() if for_time is None else for_time) // 30)
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code = int.from_bytes(digest[offset : offset + 4], "big") & 0x7FFFFFFF
+    return f"{code % 1_000_000:06d}"
 
 
 class CronometerClient:
@@ -91,6 +192,13 @@ class CronometerClient:
 
     Caches the auth token in memory and reuses it across requests.
     Re-authenticates automatically when the session expires.
+
+    Thread safety: one instance is shared across MCP tool calls, which the SDK
+    dispatches on worker threads. Auth state transitions are serialized (see
+    `_auth_lock`), edits to a given custom food are serialized per food id
+    (see `_food_lock`), and macro split reads/writes share `_macro_split_lock`.
+    Macro target updates share `_macro_targets_lock`, and diary serving edits
+    are serialized per serving id (see `_serving_lock`).
     """
 
     def __init__(self, *, session_path: Path | None = None) -> None:
@@ -101,9 +209,28 @@ class CronometerClient:
         # are computed in this zone so behavior is independent of the host clock.
         self._timezone: str | None = None
         self._session_path: Path = session_path or _DEFAULT_SESSION_PATH
+        # Guards (_user_id, _token, _timezone) and the session file mirroring
+        # them. Reentrant because the auth paths nest: login -> _save_cached_session.
+        self._auth_lock = threading.RLock()
+
+        # Serialize each food's fetch-modify-save cycle because add_food replaces the
+        # entire object. `_food_locks_guard` protects the lock registry.
+        self._food_locks: dict[int, threading.Lock] = {}
+        self._food_locks_guard = threading.Lock()
+        self._serving_locks: dict[str, threading.Lock] = {}
+        self._serving_locks_guard = threading.Lock()
+        self._macro_targets_lock = threading.Lock()
+        self._macro_split_lock = threading.Lock()
+
         # Cache of nutrient definitions (id -> {name, unit, category}).
         # Definitions are stable for an account, so fetch them once.
         self._nutrient_defs: dict[int, dict] | None = None
+        # Diary groups (meal slots) are account settings, so they are cached
+        # briefly instead of re-reading the profile on every write. See
+        # resolve_diary_group.
+        self._diary_groups: list[dict] | None = None
+        self._diary_groups_at = 0.0
+        self._diary_groups_lock = threading.Lock()
         self._http = httpx.Client(
             base_url=BASE_URL,
             headers={
@@ -144,10 +271,13 @@ class CronometerClient:
             return
         token = data.get("token")
         user_id = data.get("user_id")
-        timezone = data.get("timezone")
-        # Reject caches that lack a stored timezone (pre-timezone schema) so we
-        # re-login once and pick up the account zone rather than guessing.
-        if not isinstance(timezone, str):
+        # Missing key is the pre-timezone schema: re-login to learn the zone.
+        # Explicit null means the account has none, so honour the cache instead
+        # of re-logging in every start against a rate-limited endpoint.
+        if "timezone" not in data:
+            return
+        timezone = data["timezone"]
+        if timezone is not None and not isinstance(timezone, str):
             return
         if isinstance(token, str) and isinstance(user_id, int):
             self._user_id = user_id
@@ -165,39 +295,41 @@ class CronometerClient:
 
     def _save_cached_session(self) -> None:
         """Persist (user_id, token, timezone) so future processes can reuse it."""
-        if self._user_id is None or self._token is None:
-            return
-        try:
-            self._session_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._session_path.with_suffix(".json.tmp")
-            tmp.write_text(
-                json.dumps(
-                    {
-                        "username": self._cache_key(),
-                        "user_id": self._user_id,
-                        "token": self._token,
-                        "timezone": self._timezone,
-                    }
-                )
-            )
-            os.replace(tmp, self._session_path)
+        with self._auth_lock:
+            if self._user_id is None or self._token is None:
+                return
             try:
-                os.chmod(self._session_path, 0o600)
-            except OSError:
-                pass
-        except OSError as exc:
-            logger.warning("Failed to persist Cronometer session: %s", exc)
+                self._session_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self._session_path.with_suffix(".json.tmp")
+                tmp.write_text(
+                    json.dumps(
+                        {
+                            "username": self._cache_key(),
+                            "user_id": self._user_id,
+                            "token": self._token,
+                            "timezone": self._timezone,
+                        }
+                    )
+                )
+                os.replace(tmp, self._session_path)
+                try:
+                    os.chmod(self._session_path, 0o600)
+                except OSError:
+                    pass
+            except OSError as exc:
+                logger.warning("Failed to persist Cronometer session: %s", exc)
 
     def _invalidate_session(self) -> None:
         """Drop the in-memory token and remove the cache file."""
-        self._token = None
-        self._timezone = None
-        try:
-            self._session_path.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            logger.debug("Could not remove cached session: %s", exc)
+        with self._auth_lock:
+            self._token = None
+            self._timezone = None
+            try:
+                self._session_path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.debug("Could not remove cached session: %s", exc)
 
     def _get_credentials(self) -> tuple[str, str]:
         username = os.getenv("CRONOMETER_USERNAME")
@@ -208,8 +340,17 @@ class CronometerClient:
             )
         return username, password
 
+    @staticmethod
+    def _totp_user_code() -> str | None:
+        secret = os.getenv("CRONOMETER_TOTP_SECRET")
+        return _totp_code(secret) if secret else None
+
     def login(self) -> None:
-        """Authenticate with Cronometer and cache the session token."""
+        """Authenticate with Cronometer and cache the session token.
+
+        Holds the auth lock throughout, so concurrent callers queue instead of
+        each hitting the rate-limited login endpoint (#3).
+        """
         username, password = self._get_credentials()
 
         payload = {
@@ -224,7 +365,9 @@ class CronometerClient:
             # leaves the account setting untouched and the response echoes the
             # account's real zone.
             "timezone": None,
-            "userCode": None,
+            # 6-digit TOTP code for accounts with two-factor authentication,
+            # derived from CRONOMETER_TOTP_SECRET; null when 2FA is not in use.
+            "userCode": self._totp_user_code(),
             "build": "4.48.2 b2807-a",
             "device": "Android 14 (SDK 34), Google Pixel 6 Pro",
             "firebaseToken": "",
@@ -242,32 +385,41 @@ class CronometerClient:
         }
 
         logger.info("Logging in to Cronometer as %s", username)
-        resp = self._http.post("/api/v2/login", json=payload)
-        resp.raise_for_status()
-        data = resp.json()
+        with self._auth_lock:
+            resp = self._http.post("/api/v2/login", json=payload)
+            resp.raise_for_status()
+            data = resp.json()
 
-        if data.get("result") != "SUCCESS" and "sessionKey" not in data:
-            raise CronometerError(f"Login failed: {data}")
+            if data.get("result") != "SUCCESS" and "sessionKey" not in data:
+                if data.get("error") == "TOTP_CODE_REQUIRED":
+                    raise CronometerError(
+                        "Login failed: the account has two-factor authentication "
+                        "enabled; set CRONOMETER_TOTP_SECRET to the base32 key "
+                        "shown when 2FA was set up"
+                    )
+                raise CronometerError(f"Login failed: {data}")
 
-        self._user_id = data["id"]
-        self._token = data["sessionKey"]
-        # The login response embeds the account profile, including the user's
-        # configured IANA timezone. Prefer it over the host clock so diary
-        # timestamps are correct regardless of where the server runs. A
-        # CRONOMETER_ACCOUNT_TZ override, if set, wins over the response.
-        self._timezone = self._resolve_timezone(data.get("timezone"))
-        self._save_cached_session()
-        logger.info(
-            "Cronometer login successful (userId=%d, tz=%s, token=%s...)",
-            self._user_id,
-            self._timezone,
-            self._token[:8] if self._token else "???",
-        )
+            self._user_id = data["id"]
+            self._token = data["sessionKey"]
+            # The login response embeds the account profile, including the user's
+            # configured IANA timezone. Prefer it over the host clock so diary
+            # timestamps are correct regardless of where the server runs. A
+            # CRONOMETER_ACCOUNT_TZ override, if set, wins over the response.
+            self._timezone = self._resolve_timezone(data.get("timezone"))
+            self._save_cached_session()
+            logger.info(
+                "Cronometer login successful (userId=%d, tz=%s, token=%s...)",
+                self._user_id,
+                self._timezone,
+                self._token[:8] if self._token else "???",
+            )
 
     def _ensure_auth(self) -> None:
         """Login lazily on first use."""
         if self._token is None:
-            self.login()
+            with self._auth_lock:
+                if self._token is None:
+                    self.login()
 
     @property
     def user_id(self) -> int:
@@ -287,6 +439,22 @@ class CronometerClient:
     # Request helpers
     # ------------------------------------------------------------------
 
+    def _reauthenticate(self, stale_token: str | None) -> None:
+        """Re-login, unless another thread already replaced `stale_token`.
+
+        Comparing against the token the caller actually sent collapses a burst
+        of concurrent 401s into one login, so no thread discards a fresh token
+        a peer just won.
+        """
+        with self._auth_lock:
+            if self._token is not None and self._token != stale_token:
+                logger.debug(
+                    "Token already refreshed by another thread; skipping login"
+                )
+                return
+            self._invalidate_session()
+            self.login()
+
     def _request(self, endpoint: str, payload: dict, *, _retried: bool = False) -> dict:
         """Send a v2 POST request with JSON auth block. Re-authenticates once on failure.
 
@@ -297,6 +465,8 @@ class CronometerClient:
 
         payload["auth"] = self._auth_block()
         payload.setdefault("lastSeen", 0)
+        # A 401 is only our stale token's fault if this is still the live one.
+        sent_token = payload["auth"]["token"]
 
         logger.debug("Cronometer v2 request: POST %s", endpoint)
         resp = self._http.post(endpoint, json=payload)
@@ -307,8 +477,7 @@ class CronometerClient:
                 "Cronometer auth rejected (%d), re-authenticating",
                 resp.status_code,
             )
-            self._invalidate_session()
-            self.login()
+            self._reauthenticate(sent_token)
             return self._request(endpoint, payload, _retried=True)
 
         resp.raise_for_status()
@@ -320,8 +489,7 @@ class CronometerClient:
         if isinstance(data, dict) and data.get("result") in ("FAIL", "FAILURE"):
             if not _retried:
                 logger.warning("Cronometer request failed, re-authenticating: %s", data)
-                self._invalidate_session()
-                self.login()
+                self._reauthenticate(sent_token)
                 return self._request(endpoint, payload, _retried=True)
             raise CronometerError(f"Cronometer API error: {data}")
 
@@ -357,9 +525,9 @@ class CronometerClient:
         url = f"/api/v3/user/{self.user_id}{path}"
         logger.debug("Cronometer v3 request: %s %s", method, url)
 
-        resp = self._http.request(
-            method, url, json=json_body, headers=self._v3_headers()
-        )
+        headers = self._v3_headers()
+        sent_token = headers["x-crono-session"]
+        resp = self._http.request(method, url, json=json_body, headers=headers)
 
         # Re-authenticate once on auth failures
         if resp.status_code in (401, 403) and not _retried:
@@ -367,8 +535,7 @@ class CronometerClient:
                 "Cronometer v3 auth rejected (%d), re-authenticating",
                 resp.status_code,
             )
-            self._invalidate_session()
-            self.login()
+            self._reauthenticate(sent_token)
             return self._request_v3(method, path, json_body=json_body, _retried=True)
 
         return resp
@@ -398,38 +565,52 @@ class CronometerClient:
             return None
         return name
 
-    def _resolve_timezone(self, response_tz: str | None) -> str:
-        """Resolve the account timezone by priority.
+    def _resolve_timezone(self, response_tz: str | None) -> str | None:
+        """Env override, else the login response. None when neither is usable.
 
-        1. CRONOMETER_ACCOUNT_TZ env override (authoritative escape hatch).
-        2. The value from the login response (trustworthy now that login()
-           no longer overwrites the account's server-side zone; see #29).
-        3. The historical default.
+        Validates the response: storing an unknown name defers the failure to
+        ``_tzinfo``, where it is no longer attributable to Cronometer.
         """
         env = self._env_timezone()
         if env:
             return env
         if isinstance(response_tz, str) and response_tz:
-            return response_tz
-        return _DEFAULT_TIMEZONE
+            try:
+                ZoneInfo(response_tz)
+                return response_tz
+            except ZoneInfoNotFoundError, ValueError:
+                logger.warning(
+                    "Cronometer reported unknown timezone %r; ignoring", response_tz
+                )
+        return None
 
     def _tzinfo(self) -> ZoneInfo:
-        """Return the account's timezone, falling back to the default.
+        """The account's zone, logging in if that's the only way to learn it.
 
-        Resolved from the login response (or restored session cache). If the
-        stored name is unset or unknown (e.g. a zone missing from the system
-        tzdata), log once and fall back so stamping never hard-fails.
+        Every consumer funnels through here, so this is where the zone has to
+        be guaranteed resolved: callers used to read the clock pre-auth and get
+        the fallback, correcting only once something else triggered login.
+
+        Env override first, so an injected zone needs no network.
         """
-        name = self._timezone or _DEFAULT_TIMEZONE
+        name = self._env_timezone()
+        if not name:
+            self._ensure_auth()
+            name = self._timezone
+        if not name:
+            logger.warning(
+                "No account timezone available; stamping in %s", _FALLBACK_TIMEZONE
+            )
+            return ZoneInfo(_FALLBACK_TIMEZONE)
         try:
             return ZoneInfo(name)
         except ZoneInfoNotFoundError, ValueError:
             logger.warning(
-                "Unknown account timezone %r; falling back to %s",
+                "Unknown account timezone %r; stamping in %s",
                 name,
-                _DEFAULT_TIMEZONE,
+                _FALLBACK_TIMEZONE,
             )
-            return ZoneInfo(_DEFAULT_TIMEZONE)
+            return ZoneInfo(_FALLBACK_TIMEZONE)
 
     def now(self) -> datetime:
         """Current wall-clock time in the account's timezone (aware)."""
@@ -472,6 +653,29 @@ class CronometerClient:
         foods = data.get("foods", [])
         logger.info("Food search for %r returned %d results", query, len(foods))
         return foods
+
+    def get_recent_foods(self) -> list[dict]:
+        """Remembered foods in the app's recent order, with food/serving/count.
+
+        The native list has an observed limit of 50 and no date-range or
+        pagination arguments. References can outlive their diary entries.
+        """
+        data = self._request(
+            "/api/v2/get_recent_foods", {"config": {"call_version": 1}}
+        )
+        rows = data.get("servings", [])
+        logger.info("Fetched %d remembered foods", len(rows))
+        # The app reverses the response; diary dates can be backdated.
+        return list(reversed(rows))
+
+    def get_frequent_foods(self) -> list[dict]:
+        """The same remembered foods ranked by Cronometer's frequency counter.
+
+        Counts are ranking signals, not diary totals. Ties retain recent order.
+        """
+        return sorted(
+            self.get_recent_foods(), key=lambda row: row["count"], reverse=True
+        )
 
     # ------------------------------------------------------------------
     # Food details
@@ -527,8 +731,10 @@ class CronometerClient:
         sugar_g: float = 0,
         sodium_mg: float = 0,
         saturated_fat_g: float = 0,
+        extra_nutrients: dict[int, float] | None = None,
         serving_name: str = "1 serving",
         serving_grams: float = 100.0,
+        barcodes: list[str] | None = None,
     ) -> dict:
         """Create a custom food in Cronometer.
 
@@ -536,8 +742,24 @@ class CronometerClient:
         They are normalized to per-100g internally, since Cronometer stores
         all nutrient data on a per-100g basis.
 
+        Args:
+            extra_nutrients: Additional nutrients beyond the core macros above
+                (vitamins, minerals, amino acids, individual fatty acids,
+                etc.), keyed by Cronometer nutrient ID and valued per the full
+                serving like the named macro args. Use get_nutrient_definitions()
+                to look up IDs -- the account's full nutrient catalog (~95
+                entries) rather than the small NUTRIENT_IDS convenience map.
+                Must not reuse an ID already written by the named macro args
+                above; doing so raises ValueError rather than silently
+                duplicating or shadowing an entry.
+            barcodes: Product barcodes (EAN/UPC/GTIN) to attach; scanning one
+                in the app finds this food. Spaces and dashes are stripped and
+                the check digit verified; a bad code raises ValueError.
+
         Returns {"food_id": int, "measure_id": int | None}.
         """
+        barcodes = normalize_barcodes(barcodes or [])
+
         # Cronometer stores nutrients per 100g -- normalize from per-serving.
         scale = 100.0 / serving_grams if serving_grams > 0 else 1.0
 
@@ -563,6 +785,19 @@ class CronometerClient:
             {"id": NUTRIENT_IDS["net_carbs"], "amount": round(net_carbs * scale, 2)},
         ]
 
+        if extra_nutrients:
+            overlap = set(extra_nutrients) & _RESERVED_CUSTOM_FOOD_NUTRIENT_IDS
+            if overlap:
+                raise ValueError(
+                    f"extra_nutrients overlaps IDs already set by the named "
+                    f"macro args: {sorted(overlap)}. Use the named args for "
+                    f"those instead."
+                )
+            nutrients.extend(
+                {"id": nid, "amount": round(amount * scale, 2)}
+                for nid, amount in extra_nutrients.items()
+            )
+
         payload = {
             "data": {
                 "id": 0,
@@ -574,19 +809,35 @@ class CronometerClient:
                 "defaultMeasureId": 0,
                 "comments": None,
                 "alternateId": None,
+                # The first measure becomes the server-assigned default.
                 "measures": [
                     {
                         "id": 0,
                         "name": serving_name,
                         "value": serving_grams,
                         "amount": 1.0,
-                        "type": "Atomic",
-                    }
+                        "type": "Weight",
+                    },
+                    {
+                        "id": 0,
+                        "name": "g",
+                        "value": 1.0,
+                        "amount": 1.0,
+                        "type": "Weight",
+                    },
+                    {
+                        "id": 0,
+                        "name": "oz",
+                        "value": _OZ_GRAMS,
+                        "amount": 1.0,
+                        "type": "Weight",
+                    },
                 ],
                 "labelType": "AMERICAN_2016",
                 "nutrients": nutrients,
                 "properties": {},
                 "foodTags": [],
+                "barcodes": barcodes,
             },
             "config": {"call_version": 1},
         }
@@ -600,6 +851,781 @@ class CronometerClient:
         return {"food_id": food_id, "measure_id": None}
 
     # ------------------------------------------------------------------
+    # Custom food edit / retire
+    # ------------------------------------------------------------------
+
+    def _save_custom_food(self, food: dict) -> dict:
+        """Re-send a full food object to /api/v2/add_food, which upserts.
+
+        A non-zero id edits that food in place (verified against the live API:
+        the id, measure ids and unchanged nutrients all survive). The server
+        tacks FOOD_CHANGED sync messages onto get_food responses; those are not
+        food data and are dropped before sending.
+        """
+        data = copy.deepcopy(food)
+        data.pop("messages", None)
+        payload = {"data": data, "config": {"call_version": 1}}
+        resp = self._request("/api/v2/add_food", payload)
+        if resp.get("id") != data["id"]:
+            raise CronometerError(f"Failed to save custom food {data['id']}: {resp}")
+        return resp
+
+    def _food_lock(self, food_id: int) -> threading.Lock:
+        """The lock serializing edits of one custom food; see __init__."""
+        with self._food_locks_guard:
+            lock = self._food_locks.get(food_id)
+            if lock is None:
+                lock = self._food_locks[food_id] = threading.Lock()
+            return lock
+
+    def _get_custom_food(self, food_id: int) -> dict:
+        """Fetch a food and refuse anything that isn't a plain custom food.
+
+        Re-sending a database food through add_food is untested territory (it
+        might create a private copy or fail), so only source "Custom" -- what
+        get_food reports for user-created foods -- may be edited or retired.
+
+        User-created recipes report source "Custom" too, but they carry an
+        `ingredients` array their nutrient totals are derived from, and their
+        measures follow different rules. Editing one as a plain food would
+        leave it inconsistent, so recipes are refused as well.
+        """
+        food = self.get_food(food_id)
+        if food.get("source") != "Custom":
+            raise CronometerError(
+                f"Food {food_id} ({food.get('name')!r}) is not a custom food "
+                f"(source={food.get('source')!r}); only custom foods can be edited"
+            )
+        if food.get("ingredients"):
+            raise CronometerError(
+                f"Food {food_id} ({food.get('name')!r}) is a recipe; only plain "
+                f"custom foods can be edited or deleted"
+            )
+        return food
+
+    @staticmethod
+    def _default_measure(food: dict) -> dict | None:
+        measures = food.get("measures") or []
+        for m in measures:
+            if m.get("id") == food.get("defaultMeasureId"):
+                return m
+        return measures[0] if measures else None
+
+    def update_custom_food(
+        self,
+        food_id: int,
+        *,
+        name: str | None = None,
+        calories: float | None = None,
+        protein_g: float | None = None,
+        fat_g: float | None = None,
+        carbs_g: float | None = None,
+        fiber_g: float | None = None,
+        sugar_g: float | None = None,
+        sodium_mg: float | None = None,
+        saturated_fat_g: float | None = None,
+        extra_nutrients: dict[int, float] | None = None,
+        serving_name: str | None = None,
+        serving_grams: float | None = None,
+        serving_quantity: float | None = None,
+        barcodes: list[str] | None = None,
+    ) -> dict:
+        """Edit a user-created custom food in place.
+
+        Only the fields passed (not None) change; everything else is re-sent
+        exactly as the server returned it. Nutrient amounts are per serving --
+        the default measure's weight, or serving_grams when given -- and are
+        normalized to per-100g like create_custom_food. Changing serving_grams
+        alone leaves the stored per-100g values as they are, so the food's
+        per-serving numbers shift with the new weight.
+
+        A measure is `amount` units of `name` weighing `value` grams in total,
+        and the app renders the serving as "<amount> <name>". Setting the
+        weight therefore also resets the quantity (to serving_quantity, or 1)
+        and makes the measure a named ("Atomic") serving. Otherwise a food
+        first saved as "400 g" keeps amount=400 and type "Weight" and shows up
+        as "400 <serving_name>" with no weight of its own. A quantity leading
+        serving_name ("2 cookies") is moved into the quantity for the same
+        reason. A quantity set without serving_grams keeps the total weight,
+        so the per-unit weight changes.
+
+        barcodes replaces the food's whole barcode list ([] clears it) and is
+        validated like create_custom_food's.
+
+        Returns {"food_id": int, "name": str}.
+        """
+        if extra_nutrients:
+            overlap = set(extra_nutrients) & _RESERVED_CUSTOM_FOOD_NUTRIENT_IDS
+            if overlap:
+                raise ValueError(
+                    f"extra_nutrients overlaps IDs already set by the named "
+                    f"macro args: {sorted(overlap)}. Use the named args for "
+                    f"those instead."
+                )
+
+        # The server splits a leading quantity off a new measure's name
+        # ("10 pieces" is stored as amount=10, name="pieces") but not when
+        # an existing measure is re-sent, so do the same here. Done before
+        # validation so an inferred quantity is checked too.
+        quantity_label = "serving_quantity"
+        if serving_name is not None:
+            led = _QUANTITY_LED_NAME.match(serving_name)
+            if led and float(led.group(1)) > 0:
+                serving_name = led.group(2)
+                if serving_quantity is None:
+                    serving_quantity = float(led.group(1))
+                    quantity_label = "serving_name quantity"
+
+        for label, v in (
+            ("serving_grams", serving_grams),
+            (quantity_label, serving_quantity),
+        ):
+            if v is not None and not (math.isfinite(v) and v > 0):
+                raise ValueError(f"{label} must be a positive number, got {v!r}")
+
+        if barcodes is not None:
+            barcodes = normalize_barcodes(barcodes)
+
+        with self._food_lock(food_id):
+            food = self._get_custom_food(food_id)
+
+            if barcodes is not None:
+                food["barcodes"] = barcodes
+
+            if name is not None:
+                old_name = food.get("name")
+                food["name"] = name
+                for t in food.get("translations", []):
+                    if t.get("name") == old_name:
+                        t["name"] = name
+
+            measure = self._default_measure(food)
+            if measure is not None:
+                if serving_name is not None:
+                    measure["name"] = serving_name
+                if serving_grams is not None:
+                    measure["value"] = serving_grams
+                if serving_grams is not None or serving_quantity is not None:
+                    measure["amount"] = (
+                        serving_quantity if serving_quantity is not None else 1.0
+                    )
+                    measure["type"] = "Atomic"
+            grams = (measure or {}).get("value") or 100.0
+            scale = 100.0 / grams if grams > 0 else 1.0
+
+            per_serving = {
+                NUTRIENT_IDS["energy"]: calories,
+                NUTRIENT_IDS["protein"]: protein_g,
+                NUTRIENT_IDS["fat"]: fat_g,
+                NUTRIENT_IDS["carbs"]: carbs_g,
+                NUTRIENT_IDS["fiber"]: fiber_g,
+                NUTRIENT_IDS["sugar"]: sugar_g,
+                NUTRIENT_IDS["sodium"]: sodium_mg,
+                NUTRIENT_IDS["saturated_fat"]: saturated_fat_g,
+            }
+            updates = {
+                nid: round(v * scale, 2)
+                for nid, v in per_serving.items()
+                if v is not None
+            }
+            for nid, v in (extra_nutrients or {}).items():
+                updates[nid] = round(v * scale, 2)
+
+            nutrients = food.setdefault("nutrients", [])
+            by_id = {n["id"]: n for n in nutrients}
+
+            def set_amount(nid: int, amount: float) -> None:
+                entry = by_id.get(nid)
+                if entry is None:
+                    entry = {"id": nid, "amount": amount}
+                    nutrients.append(entry)
+                    by_id[nid] = entry
+                else:
+                    entry["amount"] = amount
+
+            for nid, amount in updates.items():
+                set_amount(nid, amount)
+
+            # Derived duplicates the app stores alongside the macros (see
+            # create_custom_food): mirrored protein/fat/carbs and net carbs.
+            for src, mirror in ((203, -203), (204, -204), (205, -205)):
+                if src in updates:
+                    set_amount(mirror, updates[src])
+            if NUTRIENT_IDS["carbs"] in updates or NUTRIENT_IDS["fiber"] in updates:
+                carbs = by_id.get(NUTRIENT_IDS["carbs"], {}).get("amount", 0)
+                fiber = by_id.get(NUTRIENT_IDS["fiber"], {}).get("amount", 0)
+                set_amount(NUTRIENT_IDS["net_carbs"], round(max(0, carbs - fiber), 2))
+
+            self._save_custom_food(food)
+        logger.info("Updated custom food %r (id=%d)", food["name"], food_id)
+        return {"food_id": food_id, "name": food["name"]}
+
+    def retire_custom_food(self, food_id: int) -> dict:
+        """Retire (soft-delete) a user-created custom food.
+
+        Sets `retired` on the food and saves it. A retired food drops out of
+        search and the Custom Foods list but stays readable by id and keeps
+        existing diary entries intact. It is idempotent.
+
+        Returns {"food_id": int, "name": str, "retired": True}.
+        """
+        with self._food_lock(food_id):
+            food = self._get_custom_food(food_id)
+            food["retired"] = True
+            self._save_custom_food(food)
+        logger.info("Retired custom food %r (id=%d)", food.get("name"), food_id)
+        return {"food_id": food_id, "name": food.get("name"), "retired": True}
+
+    def delete_recipe(self, food_id: int, *, permanent: bool = False) -> dict:
+        """Delete a user-created recipe or saved meal.
+
+        Uses /api/v2/del_food, the app's own delete. By default it sends
+        `retire: true`, which is what the app does for a food that is already
+        logged: the recipe leaves search and the My Foods lists, but stays
+        readable by id and every diary entry that uses it is kept.
+
+        With permanent=True the flag is left off and the server deletes the
+        recipe outright. That also removes every diary entry that logged it
+        (verified against the live API), so it is only safe for a recipe that
+        was never logged. The app then drops the id from the recent-foods
+        list via /api/v2/delete_recent_foods; so does this method.
+
+        Plain custom foods are refused here; retire_custom_food handles them.
+
+        Returns {"food_id": int, "name": str, "meal": bool, "permanent": bool},
+        with a warning if deletion succeeded but recent-foods cleanup failed.
+        """
+        with self._food_lock(food_id):
+            food = self.get_food(food_id)
+            if food.get("source") != "Custom" or not food.get("ingredients"):
+                raise CronometerError(
+                    f"Food {food_id} ({food.get('name')!r}) is not a recipe or "
+                    f"meal you created; use delete_custom_food for custom foods"
+                )
+            payload: dict = {"id": food_id, "config": {"call_version": 1}}
+            if not permanent:
+                payload["retire"] = True
+            data = self._request("/api/v2/del_food", payload)
+            if data.get("result") != "SUCCESS":
+                raise CronometerError(f"Failed to delete recipe {food_id}: {data}")
+            result = {
+                "food_id": food_id,
+                "name": food.get("name"),
+                "meal": bool(food.get("meal")),
+                "permanent": permanent,
+            }
+            if permanent:
+                try:
+                    self._request(
+                        "/api/v2/delete_recent_foods",
+                        {"servingFoodIds": [food_id], "config": {"call_version": 2}},
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Recipe %d deleted, but recent-foods cleanup failed: %s",
+                        food_id,
+                        exc,
+                    )
+                    result["warning"] = (
+                        "Recipe was permanently deleted, but its recent-foods "
+                        "entry could not be cleared."
+                    )
+        logger.info(
+            "%s recipe %r (id=%d)",
+            "Deleted" if permanent else "Retired",
+            food.get("name"),
+            food_id,
+        )
+        return result
+
+    # ------------------------------------------------------------------
+    # Recipe creation
+    # ------------------------------------------------------------------
+
+    def create_recipe(
+        self,
+        name: str,
+        *,
+        ingredients: list[tuple],
+        serving_name: str = "Serving",
+        serving_grams: float | None = None,
+        comments: str | None = None,
+    ) -> dict:
+        """Create a recipe -- a food composed of other foods -- in Cronometer.
+
+        Recipes go through the same /api/v2/add_food endpoint as custom foods;
+        what makes a food a recipe is the presence of an `ingredients` array.
+        Each ingredient references another food by ID plus a gram weight, and
+        the recipe stores a nutrient profile aggregated from those ingredients.
+
+        This creates a *weight-based* recipe: measures are type "Weight" and
+        nutrients are stored per-100g, matching create_custom_food's convention.
+        (Cronometer's other mode, "serving-based", uses type "Recipe" measures
+        and stores nutrients per full batch, which makes the diary's `grams`
+        field a serving count instead of real grams -- see
+        enrich_diary_servings. Weight-based avoids that quirk entirely.)
+
+        Args:
+            name: Recipe name.
+            ingredients: List of (food_id, grams) tuples, or
+                (food_id, grams, measure_id) to override the ingredient's
+                display measure. The measure only affects how the amount is
+                rendered in Cronometer's UI (amount = grams / measure value);
+                `grams` is always what the nutrient math uses. When omitted,
+                the ingredient's own gram measure is resolved automatically.
+            serving_name: Name of the default serving measure.
+            serving_grams: Grams in one serving. Defaults to the full batch
+                weight (i.e. one serving = the whole recipe).
+            comments: Free-text recipe notes.
+
+        Returns {"food_id": int, "total_grams": float, "ingredient_count": int}.
+        """
+        if not ingredients:
+            raise ValueError("create_recipe requires at least one ingredient")
+        ingredient_rows, nutrients, total_grams = self._recipe_ingredients(ingredients)
+
+        # The first measure in the array becomes the server-assigned
+        # defaultMeasureId, so the serving measure leads.
+        measures = [
+            {
+                "id": 0,
+                "name": serving_name,
+                "value": total_grams if serving_grams is None else serving_grams,
+                "amount": 1.0,
+                "type": "Weight",
+            },
+            {"id": 0, "name": "g", "value": 1.0, "amount": 1.0, "type": "Weight"},
+            {
+                "id": 0,
+                "name": "oz",
+                "value": _OZ_GRAMS,
+                "amount": 1.0,
+                "type": "Weight",
+            },
+            {
+                "id": 0,
+                "name": "full recipe",
+                "value": total_grams,
+                "amount": 1.0,
+                "type": "Weight",
+            },
+        ]
+
+        payload = {
+            "data": {
+                "id": 0,
+                "name": name,
+                "category": 0,
+                "owner": None,
+                "retired": None,
+                "source": None,
+                "defaultMeasureId": 0,
+                "comments": comments,
+                "alternateId": None,
+                "ingredients": ingredient_rows,
+                "measures": measures,
+                "labelType": "AMERICAN_2016",
+                "nutrients": nutrients,
+                "properties": {"advancedServingSize": "false"},
+                "foodTags": [],
+            },
+            "config": {"call_version": 1},
+        }
+
+        data = self._request("/api/v2/add_food", payload)
+        food_id = data.get("id")
+        if not food_id:
+            raise CronometerError(f"Failed to create recipe: {data}")
+
+        logger.info(
+            "Created recipe %r (id=%d, %d ingredients, %.1fg batch)",
+            name,
+            food_id,
+            len(ingredient_rows),
+            total_grams,
+        )
+        return {
+            "food_id": food_id,
+            "total_grams": total_grams,
+            "ingredient_count": len(ingredient_rows),
+        }
+
+    def update_recipe(
+        self,
+        food_id: int,
+        *,
+        name: str | None = None,
+        ingredients: list[tuple] | None = None,
+        serving_grams: float | None = None,
+        comments: str | None = None,
+    ) -> dict:
+        """Edit a recipe created with create_recipe (or in the app) in place.
+
+        Like the app, this re-sends the whole recipe to /api/v2/add_food with
+        its id. New ingredients replace the old list, and the nutrient
+        profile is recalculated the way create_recipe does it (the server
+        stores what it is sent; it doesn't recalculate). The "full recipe"
+        measure follows the new batch weight. The default serving keeps its
+        weight unless serving_grams is given, except when it was the whole
+        batch, in which case it stays the whole batch. Existing measures keep
+        their ids, so diary entries that logged the recipe stay valid (their
+        nutrition changes with the recipe, as in the app).
+
+        Saved meals are refused. Serving-based recipes only support name and
+        notes edits. The "full recipe" measure cannot be resized independently
+        of the batch; use a separate default serving for that.
+
+        Args:
+            food_id: The recipe's food ID.
+            name: New name.
+            ingredients: New ingredient list, in create_recipe's format.
+            serving_grams: New weight of the default serving.
+            comments: New recipe notes.
+
+        Returns {"food_id", "name", "total_grams", "ingredient_count"}.
+        """
+        if (
+            name is None
+            and ingredients is None
+            and serving_grams is None
+            and comments is None
+        ):
+            raise ValueError(
+                "update_recipe needs name, ingredients, serving_grams or comments"
+            )
+        if name is not None and not name.strip():
+            raise ValueError("name must not be empty")
+        if serving_grams is not None and serving_grams <= 0:
+            raise ValueError(f"serving_grams must be positive, got {serving_grams}")
+        if ingredients is not None and not ingredients:
+            raise ValueError("ingredients must not be empty")
+
+        with self._food_lock(food_id):
+            food = self.get_food(food_id)
+            if food.get("source") != "Custom" or not food.get("ingredients"):
+                raise CronometerError(
+                    f"Food {food_id} ({food.get('name')!r}) is not a recipe you created"
+                )
+            if food.get("meal"):
+                raise CronometerError(
+                    f"Food {food_id} ({food.get('name')!r}) is a saved meal; only "
+                    f"recipes can be edited"
+                )
+
+            measures = food.get("measures") or []
+            if (ingredients is not None or serving_grams is not None) and any(
+                m.get("type") == "Recipe" for m in measures
+            ):
+                raise CronometerError(
+                    f"Recipe {food_id} is serving-based; ingredient and serving-size "
+                    f"updates require a weight-based recipe"
+                )
+            full = next((m for m in measures if m.get("name") == "full recipe"), None)
+            old_total = full.get("value") if full else None
+            default = next(
+                (m for m in measures if m.get("id") == food.get("defaultMeasureId")),
+                None,
+            )
+
+            total_grams = sum(i.get("grams") or 0 for i in food["ingredients"])
+            if ingredients is not None:
+                rows, nutrients, total_grams = self._recipe_ingredients(ingredients)
+                food["ingredients"] = rows
+                food["nutrients"] = nutrients
+                if full is not None:
+                    full["value"] = total_grams
+                if (
+                    default is not None
+                    and default is not full
+                    and serving_grams is None
+                    and old_total is not None
+                    and default.get("value") == old_total
+                ):
+                    default["value"] = total_grams
+            if serving_grams is not None:
+                if default is None:
+                    raise CronometerError(
+                        f"Recipe {food_id} has no default serving to resize"
+                    )
+                if default is full and serving_grams != default.get("value"):
+                    raise CronometerError(
+                        f"Recipe {food_id} uses the full recipe as its default serving; "
+                        f"set a separate default serving in Cronometer before resizing it"
+                    )
+                default["value"] = serving_grams
+            if name is not None:
+                food["name"] = name
+                for t in food.get("translations") or []:
+                    t["name"] = name
+            if comments is not None:
+                food["comments"] = comments
+
+            self._save_custom_food(food)
+        logger.info("Updated recipe %r (id=%d)", food["name"], food_id)
+        return {
+            "food_id": food_id,
+            "name": food["name"],
+            "total_grams": total_grams,
+            "ingredient_count": len(food["ingredients"]),
+        }
+
+    def _recipe_ingredients(
+        self, ingredients: list[tuple]
+    ) -> tuple[list[dict], list[dict], float]:
+        """Resolve recipe ingredients and the recipe's nutrient profile.
+
+        Shared by create_recipe and update_recipe; see create_recipe for the
+        ingredient tuple format. Returns (ingredient rows, nutrients per 100 g
+        of the batch, total batch grams).
+        """
+        # Normalize to (food_id, grams, measure_id|None) and validate up front so
+        # a malformed entry fails before any network call.
+        parsed: list[tuple[int, float, int | None]] = []
+        for item in ingredients:
+            if len(item) == 2:
+                food_id, grams = item
+                measure_id = None
+            elif len(item) == 3:
+                food_id, grams, measure_id = item
+            else:
+                raise ValueError(
+                    f"Each ingredient must be (food_id, grams) or "
+                    f"(food_id, grams, measure_id); got {item!r}"
+                )
+            if grams <= 0:
+                raise ValueError(
+                    f"Ingredient grams must be positive; food {food_id} got {grams!r}"
+                )
+            parsed.append((int(food_id), float(grams), measure_id))
+
+        total_grams = sum(g for _, g, _ in parsed)
+
+        # One batch call resolves every ingredient's measures, translation, and
+        # per-100g nutrient profile.
+        foods = self.get_foods([fid for fid, _, _ in parsed])
+        food_by_id = {f.get("id"): f for f in foods if isinstance(f, dict)}
+        missing = [fid for fid, _, _ in parsed if fid not in food_by_id]
+        if missing:
+            raise CronometerError(f"Ingredient food IDs not found: {missing}")
+
+        ingredient_rows: list[dict] = []
+        batch_totals: dict[int, float] = {}
+        for food_id, grams, measure_id in parsed:
+            food = food_by_id[food_id]
+            if measure_id is None:
+                measure_id = _gram_measure_id(food)
+            ingredient_rows.append(
+                {
+                    "id": 0,
+                    "foodId": food_id,
+                    "measureId": measure_id,
+                    "translationId": _translation_id(food),
+                    "grams": grams,
+                    "value": grams,
+                }
+            )
+            # Ingredient nutrients are per-100g; accumulate the batch total.
+            for n in food.get("nutrients", []):
+                if not isinstance(n, dict):
+                    continue
+                nid = n.get("id")
+                amount = n.get("amount")
+                if nid is None or not isinstance(amount, (int, float)):
+                    continue
+                batch_totals[nid] = batch_totals.get(nid, 0.0) + amount * grams / 100.0
+
+        # Cronometer stores recipe nutrients per-100g of the finished batch.
+        scale = 100.0 / total_grams
+        nutrients = [
+            {"id": nid, "amount": round(amount * scale, 6)}
+            for nid, amount in sorted(batch_totals.items())
+        ]
+
+        return ingredient_rows, nutrients, total_grams
+
+    # ------------------------------------------------------------------
+    # Recipe import (free-text ingredients)
+    # ------------------------------------------------------------------
+
+    def import_recipe(
+        self,
+        ingredients_text: str,
+        *,
+        name: str | None = None,
+        save: bool = True,
+        poll_interval: float = 1.0,
+        timeout: float = 60.0,
+    ) -> dict:
+        """Import a recipe from a free-text ingredient list.
+
+        The app's "Import Recipe" feature. Where create_recipe needs a food ID
+        and gram weight per ingredient, this hands raw lines ("2 tbsp ketchup")
+        to Cronometer's parser, which does the food matching and unit-to-gram
+        conversion. Matching is fuzzy, so callers should review the results.
+
+        The import is async: the server returns a future id which this polls
+        until complete. Matches are then saved via create_recipe.
+
+        Args:
+            ingredients_text: Ingredient lines separated by newlines.
+            name: Recipe name. Defaults to the server-generated one.
+            save: When False, parse only and skip persistence.
+            poll_interval: Seconds between poll attempts.
+            timeout: Give up after this many seconds of polling.
+
+        Returns "recipe_name", "ingredients" (usable matches), and "unmatched".
+        When save=True, also create_recipe's "food_id", "total_grams", and
+        "ingredient_count".
+        """
+        if not ingredients_text or not ingredients_text.strip():
+            raise ValueError("import_recipe requires at least one ingredient line")
+
+        started = self._start_recipe_import(ingredients_text)
+        result = self._await_async_result(
+            started,
+            poll_interval=poll_interval,
+            timeout=timeout,
+        )
+
+        recipe = result.get("recipe") or {}
+        recipe_name = name or recipe.get("name") or "Imported recipe"
+
+        matched, unmatched = self._split_import_entries(result.get("entries") or [])
+
+        out: dict = {
+            "recipe_name": recipe_name,
+            "ingredients": matched,
+            "unmatched": unmatched,
+        }
+        if not save:
+            return out
+
+        if not matched:
+            raise CronometerError(
+                "Recipe import matched no usable ingredients; "
+                f"unresolved lines: {[u['raw_text'] for u in unmatched]}"
+            )
+
+        created = self.create_recipe(
+            recipe_name,
+            ingredients=[(m["food_id"], m["grams"], m["measure_id"]) for m in matched],
+        )
+        return out | created
+
+    def _start_recipe_import(self, ingredients_text: str) -> dict:
+        """Kick off an async recipe import and return the initial job state."""
+        payload = {
+            # An empty url means "parse the text"; the app sends both fields.
+            "url": "",
+            "ingredients": ingredients_text,
+            "enable_async": True,
+            "config": {"call_version": 1},
+        }
+        data = self._request(_IMPORT_RECIPE_ENDPOINT, payload)
+        self._raise_if_job_failed(data, "start recipe import")
+
+        if not data.get("id"):
+            raise CronometerError(f"Recipe import returned no job id: {data}")
+
+        logger.info("Started recipe import (job=%s)", data["id"])
+        return data
+
+    def _await_async_result(
+        self,
+        started: dict,
+        *,
+        poll_interval: float,
+        timeout: float,
+    ) -> dict:
+        """Poll an async job until it attaches a result, or fail loudly.
+
+        Small imports can complete on the initial response, so it's checked
+        before the first sleep.
+        """
+        future_id = started["id"]
+        data = started
+        deadline = time.monotonic() + timeout
+
+        while True:
+            result = data.get("result")
+            if result:
+                logger.info("Recipe import job %s completed", future_id)
+                return result
+
+            # 100% can arrive on the same response as the result, so only
+            # "done but empty" is an error.
+            if data.get("progress") == _IMPORT_COMPLETE_PROGRESS:
+                raise CronometerError(
+                    f"Recipe import job {future_id} finished without a result: {data}"
+                )
+
+            if time.monotonic() >= deadline:
+                raise CronometerError(
+                    f"Recipe import job {future_id} did not finish within "
+                    f"{timeout:g}s (last progress: {data.get('progress')!r}, "
+                    f"{data.get('message')!r})"
+                )
+
+            time.sleep(poll_interval)
+            data = self._request(
+                _POLL_ASYNC_ENDPOINT,
+                {
+                    "futureId": future_id,
+                    "resultType": _RECIPE_RESULT_TYPE,
+                    "config": {"call_version": 1},
+                },
+            )
+            self._raise_if_job_failed(data, f"poll recipe import job {future_id}")
+            logger.debug(
+                "Recipe import %s: %s%% %s",
+                future_id,
+                data.get("progress"),
+                data.get("message"),
+            )
+
+    @staticmethod
+    def _raise_if_job_failed(data: dict, action: str) -> None:
+        """Async endpoints signal failure with isError plus a message."""
+        if data.get("isError"):
+            message = data.get("message") or data.get("messages") or data
+            raise CronometerError(f"Failed to {action}: {message}")
+
+    @staticmethod
+    def _split_import_entries(entries: list) -> tuple[list[dict], list[dict]]:
+        """Split parser entries into usable matches and unresolved lines.
+
+        Entries with no food or a non-positive weight are held back, since
+        create_recipe's gram validation would reject the whole batch.
+        """
+        matched: list[dict] = []
+        unmatched: list[dict] = []
+
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            ingredient = entry.get("ingredient") or {}
+            food_id = ingredient.get("foodId")
+            grams = ingredient.get("grams")
+            row = {
+                "raw_text": entry.get("rawIngredientImport"),
+                "description": entry.get("description"),
+                "food_id": food_id,
+                "measure_id": ingredient.get("measureId"),
+                "grams": grams,
+                # False when the server couldn't map the stated unit onto a
+                # real serving size and guessed.
+                "serving_size_match": entry.get("servingSizeMatchFound"),
+                "alternate_food_ids": entry.get("topKFoodIds") or [],
+            }
+
+            if food_id and isinstance(grams, (int, float)) and grams > 0:
+                matched.append(row)
+            else:
+                unmatched.append(row)
+
+        return matched, unmatched
+
+    # ------------------------------------------------------------------
     # Diary: add serving
     # ------------------------------------------------------------------
 
@@ -610,7 +1636,8 @@ class CronometerClient:
         grams: float,
         translation_id: int = 0,
         day: date | None = None,
-        diary_group: int = 0,
+        diary_group: int | None = None,
+        at: dtime | None = None,
     ) -> dict:
         """Log a food serving to the diary.
 
@@ -620,20 +1647,24 @@ class CronometerClient:
                         (measureId field) or get_food() (defaultMeasureId or measures[].id).
                         0 is only valid for user-created custom foods; database-sourced
                         foods (CRDB/NCCDB/FDC) require a real measure ID.
-            grams: Weight in grams.
+            grams: Weight in grams, or a reference-serving count for Recipe measures.
             translation_id: Translation ID (from search results, usually 0).
             day: Date to log to. Defaults to today.
-            diary_group: Meal group. 0 = auto (based on time of day),
-                         1 = Breakfast, 2 = Lunch, 3 = Dinner, 4 = Snacks.
+            diary_group: Group number from get_diary_groups, including 0.
+                         None picks by time of day and requires unique enabled
+                         Breakfast/Lunch/Dinner/Snacks names in the account.
+                         resolve_diary_group maps an explicit name to a number.
+            at: Time of day to stamp the entry with, in the account timezone.
+                Defaults to now. Also drives the auto meal group.
 
         Returns the serving confirmation dict from the API.
         """
-        now = self.now()
+        when = at or self.now().time()
         day_str = self._format_day(day)
-        time_str = f"{now.hour}:{now.minute}:{now.second}"
+        time_str = f"{when.hour}:{when.minute}:{when.second}"
 
-        if diary_group == 0:
-            diary_group = _meal_group_for_hour(now.hour)
+        if diary_group is None:
+            diary_group = self._auto_diary_group_for_hour(when.hour)
 
         serving = {
             "order": (diary_group << 16) | 1,
@@ -665,6 +1696,223 @@ class CronometerClient:
         )
         return data
 
+    def _serving_lock(self, serving_id: str | int) -> threading.Lock:
+        """Serialize the fetch-modify-save cycle for one diary serving."""
+        key = str(serving_id)
+        with self._serving_locks_guard:
+            lock = self._serving_locks.get(key)
+            if lock is None:
+                lock = self._serving_locks[key] = threading.Lock()
+            return lock
+
+    def update_serving(
+        self,
+        serving_id: str | int,
+        day: date | None = None,
+        *,
+        grams: float | None = None,
+        measure_id: int | None = None,
+        diary_group: int | None = None,
+    ) -> dict:
+        """Change the amount, measure or meal group of a logged serving.
+
+        Fetches the day's diary, takes the serving as stored and sends it back
+        to /api/v2/edit_serving with the changed fields. The server keeps the
+        serving id. The meal group lives in the high bits of `order` (see
+        add_serving); a moved serving goes to the end of its new group. The
+        app moves entries with /api/v2/update_order, but edit_serving accepts
+        a new `order` as well (verified against the live API), so one call
+        covers both.
+
+        Args:
+            serving_id: The servingId from get_diary.
+            day: The day the serving is logged on. Defaults to today.
+            grams: New weight in grams. Requires a weight-based food or recipe;
+                serving-based recipes store reference-serving counts instead.
+            measure_id: New display measure (grams stays the amount).
+            diary_group: New meal group number, as resolve_diary_group
+                returns it for one of the account's enabled groups.
+
+        Returns the updated serving as sent.
+        """
+        if grams is None and measure_id is None and diary_group is None:
+            raise ValueError("update_serving needs grams, measure_id or diary_group")
+        if grams is not None and grams <= 0:
+            raise ValueError(f"grams must be positive, got {grams}")
+        # Group numbers come from the account's layout (resolve_diary_group);
+        # they occupy the high 16 bits of `order`.
+        if diary_group is not None and not 0 <= diary_group <= 0xFFFF:
+            raise ValueError(f"diary_group must be 0-65535, got {diary_group}")
+
+        with self._serving_lock(serving_id):
+            entries = self.get_diary(day).get("diary", [])
+            serving = next(
+                (e for e in entries if str(e.get("servingId")) == str(serving_id)),
+                None,
+            )
+            if serving is None:
+                raise CronometerError(
+                    f"No serving {serving_id} in the diary for {self._format_day(day)}"
+                )
+
+            serving = dict(serving)
+            if grams is not None:
+                food = self.get_food(serving["foodId"])
+                if any(m.get("type") == "Recipe" for m in food.get("measures") or []):
+                    raise CronometerError(
+                        f"Serving {serving_id} is a serving-based recipe; grams updates "
+                        "require a weight-based food or recipe. Change this amount "
+                        "in Cronometer instead."
+                    )
+                serving["grams"] = grams
+            if measure_id is not None:
+                serving["measureId"] = measure_id
+            if diary_group is not None and serving.get("order", 0) >> 16 != diary_group:
+                last = max(
+                    (
+                        e.get("order", 0) & 0xFFFF
+                        for e in entries
+                        if e.get("order", 0) >> 16 == diary_group
+                    ),
+                    default=0,
+                )
+                serving["order"] = (diary_group << 16) | (last + 1)
+
+            payload = {"serving": serving, "config": {"call_version": 2}}
+            data = self._request("/api/v2/edit_serving", payload)
+            if str(data.get("id")) != str(serving["servingId"]):
+                raise CronometerError(f"Failed to update serving {serving_id}: {data}")
+            logger.info("Updated serving %s on %s", serving_id, serving.get("day"))
+            return serving
+
+    # ------------------------------------------------------------------
+    # Diary: notes
+    # ------------------------------------------------------------------
+
+    def add_note(
+        self,
+        text: str,
+        day: date | None = None,
+        diary_group: int | None = None,
+        at: dtime | None = None,
+    ) -> dict:
+        """Add a note to a diary day.
+
+        Args:
+            text: The note text.
+            day: Date to add it to. Defaults to today.
+            diary_group: Meal group number the note sits in, as for
+                add_serving (None = auto, by time of day; 0 is a real group).
+            at: Time of day to stamp the note with, in the account timezone.
+                Defaults to now. Also drives the auto meal group.
+
+        Returns the stored note: {"noteId", "text", "day", "time", "order", ...}.
+        """
+        now = self.now()
+        when = at or now.time()
+        if diary_group is None:
+            diary_group = self._auto_diary_group_for_hour(when.hour)
+        # The UTC offset in force on the note's own date and time, in the
+        # account's zone (not now's offset: they differ across a DST change).
+        stamped = datetime.combine(day or now.date(), when, tzinfo=self._tzinfo())
+        offset = int((stamped.utcoffset() or timedelta(0)).total_seconds() // 60)
+        extra = {
+            "time": f"{when.hour:02d}:{when.minute:02d}:{when.second:02d}",
+            "offset": str(offset),
+        }
+        return self._save_note(
+            0,
+            text,
+            self._format_day(day),
+            (diary_group << 16) | 1,
+            extra=extra,
+        )
+
+    def update_note(self, note_id: int, text: str, day: date | None = None) -> dict:
+        """Replace the text of an existing diary note, keeping its place.
+
+        Returns the stored note.
+        """
+        entries = self.get_diary(day).get("diary", [])
+        note = next(
+            (
+                e
+                for e in entries
+                if e.get("type") == "Note" and str(e.get("noteId")) == str(note_id)
+            ),
+            None,
+        )
+        if note is None:
+            raise CronometerError(
+                f"No note {note_id} in the diary for {self._format_day(day)}"
+            )
+        # Send the stored time and offset back so an edit doesn't drop them.
+        extra = {k: str(note[k]) for k in ("time", "offset") if note.get(k) is not None}
+        return self._save_note(
+            note["noteId"], text, note["day"], note["order"], extra=extra
+        )
+
+    def _save_note(
+        self,
+        note_id: int,
+        text: str,
+        day_str: str,
+        order: int,
+        *,
+        extra: dict[str, str] | None = None,
+        _retried: bool = False,
+    ) -> dict:
+        """Create (note_id 0) or overwrite a note via /photoupload.
+
+        The app writes notes through its photo upload endpoint: a multipart
+        form, authenticated by the session token in a `sessionKey` field
+        rather than the JSON auth block. Text edits preserve existing photos.
+        """
+        if not text.strip():
+            raise ValueError("note text must not be empty")
+        self._ensure_auth()
+        sent_token = self._token
+        fields = {
+            "action": "diaryImage",
+            "sessionKey": sent_token,
+            "noteId": str(note_id),
+            "day": day_str,
+            "order": str(order),
+            "deleteExistingPhoto": "true" if note_id == 0 else "false",
+            "noteText": text,
+            **(extra or {}),
+        }
+        form = httpx.Request(
+            "POST", "/", files={k: (None, v) for k, v in fields.items()}
+        )
+        resp = self._http.post(
+            "/photoupload",
+            content=form.read(),
+            headers={"content-type": form.headers["content-type"]},
+        )
+        if resp.status_code in (401, 403) and not _retried:
+            self._reauthenticate(sent_token)
+            return self._save_note(
+                note_id, text, day_str, order, extra=extra, _retried=True
+            )
+
+        resp.raise_for_status()
+        try:
+            data = resp.json()
+        except ValueError:
+            raise CronometerError(f"Failed to save note: {resp.text[:300]}") from None
+        if isinstance(data, dict) and data.get("result") in ("FAIL", "FAILURE"):
+            if not _retried:
+                self._reauthenticate(sent_token)
+                return self._save_note(
+                    note_id, text, day_str, order, extra=extra, _retried=True
+                )
+            raise CronometerError(f"Failed to save note: {data}")
+        if not isinstance(data, dict) or "noteId" not in data:
+            raise CronometerError(f"Failed to save note: {data}")
+        logger.info("Saved note %s on %s", data["noteId"], day_str)
+        return data
+
     # ------------------------------------------------------------------
     # Diary: get diary entries
     # ------------------------------------------------------------------
@@ -690,28 +1938,33 @@ class CronometerClient:
     # ------------------------------------------------------------------
 
     def delete_entries(self, entry_ids: list[str], day: date | None = None) -> dict:
-        """Remove diary entries by their serving IDs.
+        """Remove diary entries by their IDs.
 
-        Fetches the diary for the given day, matches entries by servingId,
-        and sends the full serving objects to the v3 DELETE endpoint.
+        Fetches the diary for the given day, matches entries by their ID --
+        servingId for foods, exerciseId for exercises, noteId for notes,
+        biometricId for biometrics -- and sends them to the v3 DELETE
+        endpoint in the shape the app uses (see _v3_diary_entry).
 
         Uses: DELETE /api/v3/user/{userId}/diary-entries
 
         Args:
-            entry_ids: List of serving IDs to delete (as strings).
+            entry_ids: List of entry IDs to delete (as strings).
             day: The day the entries belong to. Defaults to today.
 
         Returns dict with removed IDs and count.
         """
-        # Fetch the diary to get full serving objects (required by v3 API)
+        # Fetch the diary to get full entry objects (required by v3 API)
         diary_data = self.get_diary(day)
         diary_entries = diary_data.get("diary", [])
 
         id_set = {str(eid) for eid in entry_ids}
         to_delete = []
+        removed_ids = []
         for entry in diary_entries:
-            if str(entry.get("servingId")) in id_set:
-                to_delete.append(entry)
+            entry_id = _diary_entry_id(entry)
+            if entry_id is not None and str(entry_id) in id_set:
+                to_delete.append(_v3_diary_entry(entry))
+                removed_ids.append(str(entry_id))
 
         if not to_delete:
             logger.warning(
@@ -727,7 +1980,6 @@ class CronometerClient:
         )
 
         if resp.status_code == 204:
-            removed_ids = [str(e["servingId"]) for e in to_delete]
             logger.info(
                 "Deleted %d entries for %s: %s",
                 len(removed_ids),
@@ -947,6 +2199,51 @@ class CronometerClient:
         )
         return {"macros": macros, "nutrients": nutrients}
 
+    def label_diary_groups(self, diary: dict) -> dict:
+        """Add each diary entry's group (meal slot) name (best-effort).
+
+        Every entry's `order` carries its group in the bits above 16, but the
+        number means nothing without the account's group names (see
+        get_diary_groups). This adds to each entry:
+
+          diary_group: {"group": int, "name": str | None}
+
+        `name` is None when the number isn't one of the account's groups,
+        rather than a guess. Disabled groups are named too, since an entry
+        can still sit in one.
+
+        Best-effort like enrich_diary_servings: if the group names can't be
+        read the diary is returned unlabeled. The diary dict is mutated in
+        place and also returned. The profile is only read when at least one
+        entry has an order, and a warm cache makes it free.
+        """
+        if not isinstance(diary, dict):
+            return diary
+        entries = diary.get("diary")
+        if not isinstance(entries, list):
+            return diary
+
+        def entry_group(entry: object) -> int | None:
+            order = entry.get("order") if isinstance(entry, dict) else None
+            if isinstance(order, int) and not isinstance(order, bool) and order >= 0:
+                return order >> 16
+            return None
+
+        if all(entry_group(e) is None for e in entries):
+            return diary
+        try:
+            groups, _ = self._diary_groups_for_lookup()
+        except Exception as exc:  # best-effort: keep the diary unlabeled
+            logger.warning("Diary group labels skipped (profile read failed): %s", exc)
+            return diary
+
+        names = {g["group"]: g["name"] for g in groups}
+        for entry in entries:
+            group = entry_group(entry)
+            if group is not None:
+                entry["diary_group"] = {"group": group, "name": names.get(group)}
+        return diary
+
     def enrich_diary_servings(self, diary: dict) -> dict:
         """Merge food metadata into a raw get_diary payload (best-effort).
 
@@ -955,9 +2252,11 @@ class CronometerClient:
         merges per-entry:
 
           - name, source, category: from the food object
-          - measure: {measure_id, name, grams_per_unit} for the entry's
-            measureId (falls back to the food's defaultMeasureId)
-          - servings: grams / grams_per_unit, when derivable
+          - serving_size: {measure_id, quantity, unit, grams} defining one
+            portion in the entry's measureId (falls back to defaultMeasureId).
+            Recipe measures have null grams: their value is a reference-serving
+            count, not a gram weight.
+          - servings: number of those portions consumed, when derivable
           - nutrients: the food's nutrient profile scaled to the entry's amount
             (per-100g for Weight/Atomic measures, per-serving for Recipe
             measures), labeled with name/unit/category via the nutrient
@@ -1018,18 +2317,26 @@ class CronometerClient:
             )
             grams = entry.get("grams")
             if measure:
-                grams_per_unit = measure.get("value")
-                entry["measure"] = {
+                portion_value = measure.get("value")
+                quantity = measure.get("amount", 1)
+                if not (
+                    isinstance(quantity, (int, float))
+                    and math.isfinite(quantity)
+                    and quantity > 0
+                ):
+                    quantity = None
+                entry["serving_size"] = {
                     "measure_id": measure.get("id"),
-                    "name": measure.get("name"),
-                    "grams_per_unit": grams_per_unit,
+                    "quantity": quantity,
+                    "unit": measure.get("name"),
+                    "grams": None if measure.get("type") == "Recipe" else portion_value,
                 }
                 if (
                     isinstance(grams, (int, float))
-                    and isinstance(grams_per_unit, (int, float))
-                    and grams_per_unit
+                    and isinstance(portion_value, (int, float))
+                    and portion_value
                 ):
-                    entry["servings"] = round(grams / grams_per_unit, 4)
+                    entry["servings"] = round(grams / portion_value, 4)
 
             # Nutrient scaling depends on the measure type:
             #   - Recipe measures: nutrients are stored per one reference
@@ -1088,6 +2395,406 @@ class CronometerClient:
         data = self._request("/api/v2/get_macro_target_templates", payload)
         logger.info("Fetched macro target templates")
         return data
+
+    def get_target_rows(self) -> dict[int, dict]:
+        """Per-nutrient target rows keyed by nutrient id (/api/v2/get_targets).
+
+        Each row is {"id", "min", "max", "vis", "custom"}.
+        """
+        data = self._request("/api/v2/get_targets", {"config": {"call_version": 1}})
+        return {row["id"]: row for row in data.get("targets") or [] if "id" in row}
+
+    def _edit_target_row(self, current: dict, nutrient_id: int, **changes) -> dict:
+        """Write one target row with /api/v2/edit_target.
+
+        edit_target replaces the whole row (a field left out is cleared), so
+        the current row is merged first. The write field for `custom` is `cus`.
+        """
+        body = {
+            "id": nutrient_id,
+            "min": current.get("min"),
+            "max": current.get("max"),
+            "vis": current.get("vis", True),
+            "cus": current.get("custom", False),
+        }
+        body.update(changes)
+        data = self._request("/api/v2/edit_target", dict(body))
+        if data.get("result") != "SUCCESS":
+            raise CronometerError(f"edit_target {nutrient_id} failed: {data}")
+        return body
+
+    def get_fixed_macro_targets(self) -> dict:
+        """Macro targets, weight goal and sodium target.
+
+        Gram targets come from profile prefs (what the diary summary and
+        energy target use); `rows` shows the per-nutrient target rows the app
+        displays next to the diary totals, which set_macro_targets keeps equal.
+        The daily energy target is not stored: Cronometer derives it from BMR,
+        activity and `weightGoal` (weight change per week, negative to lose),
+        so the weight goal is how the calorie target moves.
+        """
+        prefs = self._get_profile_prefs()
+
+        def num(key: str) -> float | None:
+            val = prefs.get(key)
+            try:
+                return float(val) if val is not None else None
+            except TypeError, ValueError:
+                return None
+
+        out = {name: num(key) for name, key in FIXED_TARGET_PREFS.items()}
+        out["weight_goal_per_week"] = num("weightGoal")
+        out["weight_unit"] = prefs.get("weightUnit")
+        rows = self.get_target_rows()
+        sodium = rows.get(SODIUM_ID) or {}
+        out["sodium_mg_min"] = sodium.get("min")
+        out["sodium_mg_max"] = sodium.get("max")
+        out["rows"] = {
+            name: {
+                "min": rows.get(nid, {}).get("min"),
+                "max": rows.get(nid, {}).get("max"),
+            }
+            for name, nid in TARGET_ROW_IDS.items()
+        }
+        return out
+
+    def set_macro_targets(
+        self,
+        protein_g: float | None = None,
+        fat_g: float | None = None,
+        net_carbs_g: float | None = None,
+        weight_goal_per_week: float | None = None,
+        sodium_mg_min: float | None = None,
+        sodium_mg_max: float | None = None,
+    ) -> dict:
+        """Set macro targets in grams, the weekly weight goal and/or sodium.
+
+        Gram targets are written to both stores the app keeps: the profile
+        prefs (/api/v2/set_pref, value plus its `.max` twin) and the
+        per-nutrient target row (/api/v2/edit_target, min = max = value,
+        marked custom). Sodium is a target row only. Only the arguments passed
+        change; a one-sided sodium change keeps the other bound. Gram updates
+        require Fixed Targets mode. Validation completes before any write,
+        and both stores are read back; raises if a value did not stick.
+        """
+        grams = {"protein_g": protein_g, "fat_g": fat_g, "net_carbs_g": net_carbs_g}
+        for name, val in grams.items():
+            if val is not None and not 0 <= val <= 1000:
+                raise CronometerError(f"{name} must be between 0 and 1000, got {val}")
+        if weight_goal_per_week is not None and not -2 <= weight_goal_per_week <= 2:
+            raise CronometerError(
+                f"weight_goal_per_week must be between -2 and 2, got {weight_goal_per_week}"
+            )
+        for name, val in (
+            ("sodium_mg_min", sodium_mg_min),
+            ("sodium_mg_max", sodium_mg_max),
+        ):
+            if val is not None and not 0 <= val <= 20000:
+                raise CronometerError(f"{name} must be between 0 and 20000, got {val}")
+        if (
+            sodium_mg_min is not None
+            and sodium_mg_max is not None
+            and sodium_mg_min > sodium_mg_max
+        ):
+            raise CronometerError("sodium_mg_min must not be above sodium_mg_max")
+
+        writes: dict[str, str] = {}
+        for name, val in grams.items():
+            if val is not None:
+                key = FIXED_TARGET_PREFS[name]
+                writes[key] = f"{float(val):.1f}"
+                writes[key + ".max"] = f"{float(val):.1f}"
+        if weight_goal_per_week is not None:
+            writes["weightGoal"] = f"{float(weight_goal_per_week):.1f}"
+        row_changes = {
+            TARGET_ROW_IDS[name]: {"min": float(v), "max": float(v), "cus": True}
+            for name, v in grams.items()
+            if v is not None
+        }
+        touch_sodium = sodium_mg_min is not None or sodium_mg_max is not None
+        if not writes and not touch_sodium:
+            raise CronometerError("Pass at least one target to change")
+
+        with self._macro_targets_lock:
+            if row_changes and self._get_profile_prefs().get("macroIndex") not in (
+                0,
+                "0",
+            ):
+                raise CronometerError(
+                    "Gram targets require Fixed Targets mode. Select Fixed Targets "
+                    "in Cronometer's Macro & Energy Targets before retrying; "
+                    "no targets were changed."
+                )
+            rows = self.get_target_rows() if row_changes or touch_sodium else {}
+            if touch_sodium:
+                cur = rows.get(SODIUM_ID) or {}
+                lo = (
+                    float(sodium_mg_min)
+                    if sodium_mg_min is not None
+                    else cur.get("min")
+                )
+                hi = (
+                    float(sodium_mg_max)
+                    if sodium_mg_max is not None
+                    else cur.get("max")
+                )
+                if lo is not None and hi is not None and lo > hi:
+                    raise CronometerError(
+                        f"sodium min {lo} would be above max {hi}; pass both bounds"
+                    )
+                row_changes[SODIUM_ID] = {"min": lo, "max": hi, "cus": True}
+
+            # 1) profile prefs
+            for key, val in writes.items():
+                data = self._request(
+                    "/api/v2/set_pref",
+                    {"key": key, "val": val, "config": {"call_version": 1}},
+                )
+                if data.get("result") != "SUCCESS":
+                    raise CronometerError(f"set_pref {key} failed: {data}")
+            if writes:
+                prefs = self._get_profile_prefs()
+                wrong = {
+                    k: prefs.get(k) for k, v in writes.items() if str(prefs.get(k)) != v
+                }
+                if wrong:
+                    raise CronometerError(
+                        f"Targets did not read back as written: {wrong}"
+                    )
+
+            # 2) per-nutrient target rows
+            if row_changes:
+                for nid, changes in row_changes.items():
+                    self._edit_target_row(rows.get(nid) or {}, nid, **changes)
+                after = self.get_target_rows()
+                wrong_rows = {
+                    nid: after.get(nid)
+                    for nid, ch in row_changes.items()
+                    if (after.get(nid) or {}).get("min") != ch["min"]
+                    or (after.get(nid) or {}).get("max") != ch["max"]
+                }
+                if wrong_rows:
+                    raise CronometerError(
+                        f"Target rows did not read back as written: {wrong_rows}"
+                    )
+
+            logger.info("Set macro targets: prefs=%s rows=%s", writes, row_changes)
+            return self.get_fixed_macro_targets()
+
+    def _get_profile_prefs(self) -> dict:
+        """Profile prefs as one flat dict (the API returns one-key objects)."""
+        profile = self._request("/api/v2/get_profile", {"config": {"call_version": 1}})
+        prefs: dict = {}
+        for pref in profile.get("prefs") or []:
+            if isinstance(pref, dict):
+                prefs.update(pref)
+        return prefs
+
+    def get_diary_groups(self) -> list[dict]:
+        """The account's diary groups (meal slots), in diary order.
+
+        Group names are account settings stored as DG01..DG08 profile prefs
+        (name) with a DGnnON twin (visibility). A diary entry's `order` carries
+        its group in the bits above 16 (`order >> 16`), and that index is the
+        pref number minus one: DG01 is group 0, DG02 is group 1, and so on.
+        The names and count are customizable,
+        so "lunch" is not always group 2 -- resolve names through this list
+        instead of assuming the default Breakfast/Lunch/Dinner/Snacks layout.
+        Unset names and visibility flags use compatibility defaults: groups
+        0-4 are enabled and groups 5-7 are hidden.
+
+        Returns [{"group": int, "pref": "DG04", "name": str, "enabled": bool}].
+        """
+        prefs = self._get_profile_prefs()
+        groups: list[dict] = []
+        for group, (default_name, default_enabled) in enumerate(_DIARY_GROUP_DEFAULTS):
+            key = f"DG{group + 1:02}"
+            value = prefs.get(key, default_name)
+            groups.append(
+                {
+                    "group": group,
+                    "pref": key,
+                    "name": str(value) if value else f"Group {group + 1}",
+                    "enabled": str(prefs.get(f"{key}ON", default_enabled)).lower()
+                    == "true",
+                }
+            )
+        with self._diary_groups_lock:
+            self._diary_groups = groups
+            self._diary_groups_at = time.monotonic()
+        return groups
+
+    def _diary_groups_for_lookup(self) -> tuple[list[dict], bool]:
+        """Cached diary groups, or a fresh read if the cache is empty or old.
+
+        Returns (groups, fetched) where `fetched` says this call read the
+        profile, so a caller that misses knows a retry would only repeat it.
+        """
+        with self._diary_groups_lock:
+            cached = self._diary_groups
+            age = time.monotonic() - self._diary_groups_at
+        if cached is not None and age < _DIARY_GROUPS_TTL_SECONDS:
+            return cached, False
+        return self.get_diary_groups(), True
+
+    def resolve_diary_group(self, diary_group: str) -> dict:
+        """Turn a diary group name into the group number the write calls take.
+
+        "auto" (any case) resolves to None, which add_serving, add_note and
+        add_exercise treat as "pick by time of day". Any other value is
+        matched, ignoring case and whitespace, against the names of the account's
+        enabled groups (see get_diary_groups), so "dinner" is group 4 on an
+        account with a "Post-workout" slot and 3 on one without.
+
+        A name that isn't in the cached list is looked up again once before
+        failing, so groups renamed or added in the app work without a restart.
+
+        Raises ValueError for an unknown, disabled or ambiguous name.
+        Group 0 is writable like every other enabled group.
+
+        Returns {"group": int, "name": str}; "auto" gives {"group": None, "name":
+        "auto"}.
+        """
+        key = _diary_group_key(diary_group)
+        if key == "auto":
+            return {"group": None, "name": "auto"}
+
+        def find(groups: list[dict]) -> list[dict]:
+            return [g for g in groups if _diary_group_key(g["name"]) == key]
+
+        groups, fetched = self._diary_groups_for_lookup()
+        matches = find(groups)
+        if not matches and not fetched:
+            groups = self.get_diary_groups()
+            matches = find(groups)
+
+        writable = [g for g in matches if g["enabled"]]
+        if len(writable) > 1:
+            numbers = ", ".join(str(g["group"]) for g in writable)
+            raise ValueError(
+                f"Ambiguous diary_group '{diary_group}': matches groups {numbers}. "
+                "Give these groups distinct names in Cronometer before retrying."
+            )
+        if writable:
+            match = writable[0]
+            return {"group": match["group"], "name": match["name"]}
+        if not matches:
+            names = ["auto"] + [g["name"] for g in groups if g["enabled"]]
+            raise ValueError(
+                f"Invalid diary_group '{diary_group}'. "
+                f"Must be one of: {', '.join(names)}."
+            )
+        raise ValueError(
+            f"Diary group '{matches[0]['name']}' is disabled in the account."
+        )
+
+    def _auto_diary_group_for_hour(self, hour: int) -> int:
+        """Resolve all four meal names from one account layout before picking."""
+
+        def find(groups: list[dict]) -> dict[str, list[int]]:
+            meals: dict[str, list[int]] = {
+                name: [] for name in ("breakfast", "lunch", "dinner", "snacks")
+            }
+            for group in groups:
+                key = _diary_group_key(group["name"])
+                if group["enabled"] and key in meals:
+                    meals[key].append(group["group"])
+            return meals
+
+        groups, fetched = self._diary_groups_for_lookup()
+        meals = find(groups)
+        if any(len(matches) != 1 for matches in meals.values()) and not fetched:
+            groups = self.get_diary_groups()
+            meals = find(groups)
+        if any(len(matches) != 1 for matches in meals.values()):
+            names = ", ".join(g["name"] for g in groups if g["enabled"]) or "(none)"
+            raise ValueError(
+                "Cannot resolve diary_group 'auto': requires unique enabled "
+                "Breakfast, Lunch, Dinner and Snacks groups. "
+                f"Available groups: {names}. "
+                "Choose an explicit diary_group from get_diary_groups."
+            )
+        return meals[_meal_name_for_hour(hour)][0]
+
+    def get_macro_split(self) -> dict:
+        """Saved macro ratios as percentages of energy.
+
+        All shares are None when the total is unknown or zero. These ratios
+        are inactive when the account uses fixed targets or the keto calculator.
+        """
+        with self._macro_split_lock:
+            return macro_percentages(macro_ratios(self._get_profile_prefs()))
+
+    def _set_macro_pref(self, key: str, value: str | float) -> None:
+        payload = {
+            "key": key,
+            "val": str(value),
+            "config": {"call_version": 1},
+        }
+        data = self._request("/api/v2/set_pref", payload)
+        if data.get("result") != "SUCCESS":
+            raise CronometerError(f"Failed to set {key}: {data}")
+
+    def _restore_macro_split(self, original: dict, attempted: list[str]) -> str:
+        issues = []
+        for key in attempted:
+            if original.get(key) is None:
+                issues.append(f"cannot restore unset {key}")
+                continue
+            try:
+                self._set_macro_pref(key, original[key])
+            except Exception as exc:
+                issues.append(f"restoring {key} failed: {exc}")
+        details = f" Recovery issues: {'; '.join(issues)}." if issues else ""
+        try:
+            current = macro_ratios(self._get_profile_prefs())
+            restored = current == macro_ratios(original)
+            percentages = macro_percentages(current)
+        except Exception as exc:
+            return (
+                "Current macro split is unknown; changes may remain "
+                f"(readback failed: {exc}).{details}"
+            )
+        outcome = (
+            "Previous macro split restored."
+            if restored
+            else "Partial macro update remains."
+        )
+        return (
+            f"{outcome} Current raw ratios: {json.dumps(current)}; "
+            f"current split (%): {json.dumps(percentages)}.{details}"
+        )
+
+    def set_macro_split(self, protein: float, carbs: float, fat: float) -> dict:
+        """Set the macro split, in percent of energy.
+
+        Requires ratio mode and shares totaling 100. Writes one preference
+        per macro; on failure, attempts restoration and reports the readback.
+        Returns the split as written on success.
+        """
+        split = {"protein": protein, "carbs": carbs, "fat": fat}
+        validate_macro_split(split)
+        with self._macro_split_lock:
+            original = self._get_profile_prefs()
+            if original.get("macroIndex") not in (6, "6"):
+                raise CronometerError(
+                    "Macro split requires Macro Ratios mode. Select Ratios in "
+                    "Cronometer's Macro & Energy Targets before retrying; "
+                    "no preferences were changed."
+                )
+            attempted = []
+            for name, key in MACRO_SPLIT_PREFS.items():
+                # A timeout can occur after the server commits the preference.
+                attempted.append(key)
+                try:
+                    self._set_macro_pref(key, float(split[name]))
+                except Exception as exc:
+                    outcome = self._restore_macro_split(original, attempted)
+                    raise CronometerError(
+                        f"Failed to set {key} ({type(exc).__name__}: {exc}). {outcome}"
+                    ) from exc
+        logger.info("Set macro split to %s", split)
+        return split
 
     # ------------------------------------------------------------------
     # Fasting
@@ -1188,22 +2895,253 @@ class CronometerClient:
         )
         return data
 
+    def add_biometric(
+        self,
+        metric_id: int,
+        unit_id: int,
+        amount: float,
+        day: date | None = None,
+    ) -> dict:
+        """Record a biometric value (e.g. a weight or body fat reading).
+
+        Args:
+            metric_id: Metric ID from get_metrics (e.g. 1 for Weight,
+                8 for Body Fat).
+            unit_id: Unit ID from that metric's units (e.g. 1 for kg, 2 for
+                lbs). The value is stored in this unit.
+            amount: The reading.
+            day: Date of the reading. Defaults to today.
+
+        Several readings of one metric can share a day; get_biometrics then
+        reports their average. A reading on an earlier day doesn't change
+        the profile's current weight.
+
+        Uses: POST /api/v2/add_biometric
+
+        Returns {"biometricId": int, "metricId", "unitId", "amount", "day"}.
+        """
+        if not math.isfinite(amount) or amount < 0:
+            raise ValueError(f"amount must be a non-negative number, got {amount}")
+        biometric = {
+            "biometricId": 0,
+            "type": "Biometric",
+            "metricId": metric_id,
+            "unitId": unit_id,
+            "amount": amount,
+            "day": self._format_day(day),
+            "order": 1,
+            "meta": None,
+            "externalId": None,
+            "source": None,
+            "userId": self.user_id,
+        }
+        payload = {"biometric": biometric, "config": {"call_version": 1}}
+        data = self._request("/api/v2/add_biometric", payload)
+        if not data.get("id"):
+            raise CronometerError(f"Failed to add biometric: {data}")
+        logger.info(
+            "Recorded metric %d = %s (unit %d) on %s",
+            metric_id,
+            amount,
+            unit_id,
+            biometric["day"],
+        )
+        return {
+            "biometricId": data["id"],
+            "metricId": metric_id,
+            "unitId": unit_id,
+            "amount": amount,
+            "day": (day or self.today()).isoformat(),
+        }
+
+    # ------------------------------------------------------------------
+    # Exercise
+    # ------------------------------------------------------------------
+
+    def get_activities(self) -> list[dict]:
+        """List every activity an exercise can be logged as.
+
+        The app's activity picker merges two catalogs: the current one from
+        /api/v2/get_activity_forest (about 200 activities, ids from 1135 up,
+        grouped into categories) and the older, more detailed one from
+        /api/v2/all_legacy_activities (about 1100, ids 1-1134, e.g. "Walking
+        3.0 mph, moderate"). The id ranges don't overlap, and add_exercise
+        accepts ids from either.
+
+        Returns [{"id": int, "name": str, "legacy": bool}, ...].
+        """
+        config = {"config": {"call_version": 1}}
+        forest = self._request("/api/v2/get_activity_forest", dict(config))
+        legacy = self._request("/api/v2/all_legacy_activities", dict(config))
+        activities = [
+            {"id": a["id"], "name": a["name"], "legacy": False}
+            for a in (forest.get("activitiesMap") or {}).values()
+        ]
+        activities += [
+            {"id": a["id"], "name": a["name"], "legacy": True}
+            for a in legacy.get("activities") or []
+        ]
+        return activities
+
+    def add_exercise(
+        self,
+        activity_id: int,
+        minutes: float,
+        calories: float,
+        day: date | None = None,
+        diary_group: int | None = None,
+    ) -> dict:
+        """Log an exercise with a given calorie burn.
+
+        The app computes the burn itself from the activity, the minutes and
+        the user's weight and sends it with calorieOverride false. Here the
+        caller supplies it and calorieOverride is set, so no activity
+        intensity data is needed. The server still requires the body weight
+        (in lb), which is taken from the profile.
+
+        Args:
+            activity_id: Activity ID from get_activities.
+            minutes: Duration in minutes.
+            calories: Calories burned (a positive number).
+            day: Date to log to. Defaults to today.
+            diary_group: Meal group, as for add_serving (None = auto).
+
+        Uses: POST /api/v2/add_exercise
+
+        Returns {"exerciseId": int, "activityId", "minutes", "calories", "day"}.
+        """
+        if not math.isfinite(minutes) or minutes <= 0:
+            raise ValueError(f"minutes must be positive, got {minutes}")
+        if not math.isfinite(calories) or calories < 0:
+            raise ValueError(f"calories must be zero or positive, got {calories}")
+        if diary_group is None:
+            diary_group = self._auto_diary_group_for_hour(self.now().hour)
+
+        exercise = {
+            "exerciseId": None,
+            "type": "Exercise",
+            "activityId": activity_id,
+            "activitySpecId": None,
+            "minutes": minutes,
+            "calories": -calories,  # stored negative: energy out
+            "calorieOverride": True,
+            "weight": round(self._profile_weight_kg() / _KG_PER_LB, 1),
+            "day": self._format_day(day),
+            "order": (diary_group << 16) | 1,
+            "name": None,
+            "meta": None,
+            "externalId": None,
+            "source": None,
+            "userId": self.user_id,
+        }
+        payload = {"exercise": exercise, "config": {"call_version": 1}}
+        data = self._request("/api/v2/add_exercise", payload)
+        if not data.get("id"):
+            raise CronometerError(f"Failed to add exercise: {data}")
+        logger.info(
+            "Logged exercise %d (%.0f min, %.0f kcal) on %s",
+            activity_id,
+            minutes,
+            calories,
+            exercise["day"],
+        )
+        return {
+            "exerciseId": data["id"],
+            "activityId": activity_id,
+            "minutes": minutes,
+            "calories": calories,
+            "day": (day or self.today()).isoformat(),
+        }
+
+    def _profile_weight_kg(self) -> float:
+        """The current body weight from the profile's prefs, in kg."""
+        profile = self._request("/api/v2/get_profile", {"config": {"call_version": 1}})
+        for pref in profile.get("prefs") or []:
+            if "weightInKG" in pref:
+                return float(pref["weightInKG"])
+        raise CronometerError(
+            "The profile has no weight; set one in Cronometer before logging exercise"
+        )
+
 
 # ======================================================================
 # Helpers
 # ======================================================================
 
 
-def _meal_group_for_hour(hour: int) -> int:
-    """Map hour of day to a Cronometer diary meal group.
+def _gram_measure_id(food: dict) -> int:
+    """Return the food's gram measure ID, for use as a recipe ingredient.
 
-    1 = Breakfast, 2 = Lunch, 3 = Dinner, 4 = Snacks.
+    Ingredient measures are display metadata -- Cronometer renders the amount
+    as grams / measure value -- so the 1-gram measure makes the UI show the
+    gram weight directly. Falls back to the food's default measure when no
+    gram measure exists, since `grams` is what the nutrient math uses either
+    way.
     """
+    for m in food.get("measures", []):
+        if isinstance(m, dict) and m.get("name") == "g" and m.get("value") == 1:
+            return m["id"]
+    return food.get("defaultMeasureId") or 0
+
+
+def _translation_id(food: dict) -> int:
+    """Return the food's primary translation ID, or 0 if it has none."""
+    translations = food.get("translations")
+    if isinstance(translations, list) and translations:
+        first = translations[0]
+        if isinstance(first, dict):
+            return first.get("translationId") or 0
+    return 0
+
+
+_KG_PER_LB = 0.45359237
+
+
+# The id key get_diary uses for each diary entry type.
+_DIARY_ENTRY_ID_KEYS = {
+    "Serving": "servingId",
+    "Exercise": "exerciseId",
+    "Note": "noteId",
+    "Biometric": "biometricId",
+}
+
+
+def _diary_entry_id(entry: dict) -> int | None:
+    """The id of a get_diary entry, whatever its type."""
+    key = _DIARY_ENTRY_ID_KEYS.get(entry.get("type", "Serving"), "servingId")
+    return entry.get(key)
+
+
+def _v3_diary_entry(entry: dict) -> dict:
+    """Reshape a get_diary entry into what the v3 delete accepts.
+
+    Servings and exercises go back as they are. Notes and biometrics are
+    keyed by a plain `id` there (with noteId/biometricId the server answers
+    204 but deletes nothing, or 400). The v3 endpoint also wants `meta` as a
+    JSON string, not the object get_diary returns, or it answers 400 "Not
+    able to deserialize data provided". Both verified against the live API
+    and matching what the app sends.
+    """
+    out = dict(entry)
+    if out.get("type") in ("Note", "Biometric"):
+        out["id"] = out.pop(_DIARY_ENTRY_ID_KEYS[out["type"]])
+    if isinstance(out.get("meta"), dict):
+        out["meta"] = json.dumps(out["meta"], separators=(",", ":"))
+    return out
+
+
+def _diary_group_key(name: str) -> str:
+    """Match account names without translating them or discarding accents."""
+    return "".join(unicodedata.normalize("NFC", name).casefold().split())
+
+
+def _meal_name_for_hour(hour: int) -> str:
+    """Pick a meal name; its group number comes from the account's prefs."""
     if 4 <= hour < 10:
-        return 1  # Breakfast
+        return "breakfast"
     elif 10 <= hour < 14:
-        return 2  # Lunch
+        return "lunch"
     elif 14 <= hour < 21:
-        return 3  # Dinner
+        return "dinner"
     else:
-        return 4  # Snacks
+        return "snacks"
